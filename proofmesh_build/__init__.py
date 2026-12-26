@@ -6,6 +6,7 @@ import json
 import re
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import proofmesh_client
@@ -24,19 +25,26 @@ def _write(bundle, name, data):
     bundle.writestr(entry, data)
 
 
-def installer_files(revision=None):
+def installer_files(revision=None, *, staging_origin=None):
     root = Path(proofmesh_client.__file__).resolve().parent / "installers"
     # Keep POSIX scripts runnable and Compose identical on CRLF checkouts.
     assets = {path.name: path.read_bytes().replace(b"\r\n", b"\n") for path in root.iterdir() if path.is_file()}
     if revision is None:
+        if staging_origin is not None:
+            raise ValueError("--staging-origin requires --dev-revision")
         return assets
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("Dev bundles require a full Engine commit")
+    if not re.fullmatch(r"https://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?", staging_origin or ""):
+        raise ValueError("Dev bundles require --staging-origin with a bare HTTPS origin")
+    parsed = urlsplit(staging_origin)
+    if not parsed.hostname or parsed.port == 0:
+        raise ValueError("Invalid staging HTTPS origin")
     for name, directory in (("install.sh", b"ProofMesh/v3"), ("install.ps1", rb"ProofMesh\v3")):
         data = assets[name]
         for old, new in (
             (directory, directory + b"-dev"),
-            (b"proofmesh.goldbach.tech", b"proofmesh.dwknowledge.cloud"),
+            (b"https://proofmesh.goldbach.tech", staging_origin.encode("ascii")),
             (b"proofmesh-client/v3-dist", b"ProofMesh/v3-dev-dist"),
         ):
             if data.count(old) != 1:
@@ -80,11 +88,11 @@ def manifest(artifacts):
     }
 
 
-def build(outdir, *, dev_revision=None):
+def build(outdir, *, dev_revision=None, staging_origin=None):
     """Write client.pyz, its digest, installers and manifest to ``outdir``."""
+    assets = installer_files(dev_revision, staging_origin=staging_origin)
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    assets = installer_files(dev_revision)
     version = __version__ if dev_revision is None else f"{__version__}.dev0+g{dev_revision[:12]}"
     artifacts = {
         ARCHIVE_NAME: archive(assets, version),
@@ -106,8 +114,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("outdir", nargs="?", default="dist")
     parser.add_argument("--dev-revision", help="Build an isolated staging bundle for this Engine commit")
+    parser.add_argument("--staging-origin", help="Required HTTPS origin for a DEV bundle")
     args = parser.parse_args(argv)
-    document = build(args.outdir, dev_revision=args.dev_revision)
+    document = build(args.outdir, dev_revision=args.dev_revision, staging_origin=args.staging_origin)
     print(json.dumps(document, indent=2))
     return 0
 
