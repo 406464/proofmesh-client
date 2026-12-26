@@ -53,10 +53,10 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
 
 ### DEV 预发测试渠道（`v3-dev-dist`）
 
-Engine 的 `dev` 流水线按 40 位 Engine 提交哈希构建独立 Client 测试包（`python -m proofmesh_client.bundle dist --dev-revision <40-hex-sha>`），与正式渠道完全隔离：
+Engine 的 `dev` 流水线按 40 位 Engine 提交哈希构建独立 Client 测试包（`python -m proofmesh_client.bundle dist --dev-revision <40-hex-sha> --staging-origin "$PROOFMESH_STAGING_ORIGIN"`），与正式渠道完全隔离：
 
 - 版本号附 `.dev0+g<12位提交前缀>` 标记，`client-bundle.json` 附加 `channel: "dev"` 与 `engine_commit`。
-- 默认使用预发站 `https://proofmesh.dwknowledge.cloud`（见 `proofmesh_build/__init__.py`）与绑定该提交的 Verifier 镜像 `participant-v3-dev-<40位提交>`。
+- 预发公网地址由组织级 Actions 变量 `PROOFMESH_STAGING_ORIGIN` 提供，显式传入打包器及 `python -m scripts.build_hosted` 的 `--staging-origin`；必须为不带路径的 HTTPS origin，缺失或非法值直接失败，不回退到任何站点。Verifier 镜像仍绑定 Engine 提交 `participant-v3-dev-<40位提交>`。
 - 安装目录隔离为 `ProofMesh/v3-dev`（Windows 为 `%LOCALAPPDATA%\ProofMesh\v3-dev`），MCP 服务名附 `-dev` 后缀（`proofmesh-dev` / `proofmesh-planner-dev`），凭据目录与 Compose 项目名按 Host URL 与成员隔离。
 - 预发站身份独立于主站；DEV 测试包**不支持** `--auto-upgrade`（仅支持固定镜像）。
 

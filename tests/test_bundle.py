@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import pytest
 
 from proofmesh_client import __version__
 from proofmesh_client import bundle
@@ -77,15 +78,18 @@ def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
     from zipfile import ZipFile
 
     revision = "a1" * 20
-    manifest = bundle.build(tmp_path, dev_revision=revision)
+    origin = "https://staging.example.test:8443"
+    manifest = bundle.build(tmp_path, dev_revision=revision, staging_origin=origin)
     assert manifest["channel"] == "dev" and manifest["engine_commit"] == revision
     for name, directory in (("install.sh", "ProofMesh/v3-dev"), ("install.ps1", r"ProofMesh\v3-dev")):
         script = (tmp_path / name).read_text()
         assert directory in script
-    check_installer_urls(tmp_path, "https://proofmesh.dwknowledge.cloud",
+    check_installer_urls(tmp_path, origin,
                          "https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist")
     with ZipFile(tmp_path / "client.pyz") as archive:
         assert b"participant-v3-dev-" + revision.encode() in archive.read("proofmesh_client/installers/compose.yml")
+        for name in ("install.sh", "install.ps1"):
+            assert origin.encode() in archive.read("proofmesh_client/installers/" + name)
     version = subprocess.check_output([sys.executable, "-I", tmp_path / "client.pyz", "--version"], text=True)
     assert version.strip() == manifest["client_version"] == __version__ + ".dev0+g" + revision[:12]
     check = [sys.executable, Path(__file__).parents[1] / "scripts/check_bundle.py", tmp_path]
@@ -95,15 +99,23 @@ def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
 
 def test_hosted_mirrors_pin_scripts_and_archive_to_same_site(tmp_path):
     from scripts.build_hosted import build_hosted
-    for revision, host in [(None, "goldbach.tech"), ("a" * 40, "dwknowledge.cloud")]:
-        directory = tmp_path / host
-        build_hosted(directory, revision)
+    for revision, origin in [(None, "https://proofmesh.goldbach.tech"), ("a" * 40, "https://other.example.test")]:
+        directory = tmp_path / origin.split("://")[1]
+        build_hosted(directory, revision, staging_origin=origin if revision else None)
         for name in ("install.sh", "install.ps1"):
             script = (directory / name).read_text(encoding="utf-8")
             assert "__ORIGIN__" not in script and "raw.githubusercontent.com" not in script
-        origin = f"https://proofmesh.{host}"
         check_installer_urls(directory, origin, origin + "/client/v3")
         check = [sys.executable, "scripts/check_bundle.py", str(directory)]
         if revision:
             check.extend(["--dev-revision", revision])
         subprocess.run(check, check=True)
+
+
+@pytest.mark.parametrize("origin", [None, "", "http://example.test", "https://x.test/path", "https://x.test/'", "https://x.test:99999"])
+def test_dev_requires_bare_https_origin(tmp_path, origin):
+    from scripts.build_hosted import build_hosted
+    for builder in (bundle.build, build_hosted):
+        with pytest.raises(ValueError):
+            builder(tmp_path / "dist", dev_revision="a" * 40, staging_origin=origin)
+    assert not (tmp_path / "dist").exists()
