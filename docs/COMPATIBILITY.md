@@ -48,6 +48,7 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
 
 - 正式渠道发布 5 份公开制品：`client.pyz`、`client.pyz.sha256`、`install.sh`、`install.ps1`、`client-bundle.json`（`compose.yml` 内嵌在 `client.pyz` 内，无需额外静态路由）。
 - 主站可通过同域 `/client/v3/`（由 `scripts/build_hosted.py` 生成，将脚本与制品同时固定在同源站点）或 GitHub `ProofMesh-org/proofmesh-client` 的 `v3-dist` 分支提供安装；其他团队站点渲染各自真实同域地址并读取同域 `client-bundle.json`。
+- 正式发布流水线从组织级 Actions 变量 `PROOFMESH_PRODUCTION_ORIGIN` 读取主站地址，显式传入 `python -m proofmesh_client.bundle dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"` 及 `python -m scripts.build_hosted dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"`。必须为使用合法多段 DNS 名、不带路径的 HTTPS origin，缺失或非法值直接失败；不得与 `--dev-revision` 混用。本地构建不传参数仍使用历史默认主站地址。
 - 保留 2.x 独立地址与完整制品；旧升级器可能直接覆盖现有 profile，升级前先在隔离环境试装。
 - Client 日常 PR 以 `dev` 为目标。PR、`dev` 和 `main` 的 CI 仅保存测试制品；Engine 发布清单固定已审查的 Client 提交，在双架构验收安装包、确认正式镜像可用且生产 Host 验收通过后再更新 `v3-dist`、核对五份公开制品并切换 Web。此后合入 Client `main` 不会覆盖已发布安装包；Client 仓库的 `vX.Y.Z` 标签仅创建 GitHub Release 草稿。
 
