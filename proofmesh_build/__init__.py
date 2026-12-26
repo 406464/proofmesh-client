@@ -29,17 +29,17 @@ def installer_files(revision=None, *, staging_origin=None, production_origin=Non
     root = Path(proofmesh_client.__file__).resolve().parent / "installers"
     # Keep POSIX scripts runnable and Compose identical on CRLF checkouts.
     assets = {path.name: path.read_bytes().replace(b"\r\n", b"\n") for path in root.iterdir() if path.is_file()}
-    if revision is None and staging_origin is not None:
-        raise ValueError("--staging-origin requires --dev-revision")
-    if revision is not None and production_origin is not None:
-        raise ValueError("--production-origin cannot be used with --dev-revision")
+    if (revision is None and staging_origin is not None) or (revision is not None and production_origin is not None):
+        raise ValueError("--staging-origin requires --dev-revision; --production-origin forbids it")
     if revision is not None and not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("Dev bundles require a full Engine commit")
     origin = staging_origin if revision is not None else production_origin
     if revision is None and origin is None:
         return assets
     flag = "--staging-origin" if revision is not None else "--production-origin"
-    if not re.fullmatch(r"https://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?", origin or ""):
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    pattern = r"https://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?" if revision is not None else rf"https://(?:{label}\.)+{label}(?::[0-9]{{1,5}})?"
+    if not re.fullmatch(pattern, origin or ""):
         raise ValueError(f"{flag} requires a bare HTTPS origin")
     if urlsplit(origin).port == 0:
         raise ValueError(f"Invalid HTTPS origin for {flag}")

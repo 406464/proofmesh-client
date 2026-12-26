@@ -102,20 +102,21 @@ def test_hosted_mirrors_pin_scripts_and_archive_to_same_site(tmp_path, revision,
     with zipfile.ZipFile(directory / "client.pyz") as archive:
         assert all(origin.encode() in archive.read("proofmesh_client/installers/" + name) for name in ("install.sh", "install.ps1"))
     check_installer_urls(directory, origin, origin + "/client/v3")
-    check = [sys.executable, "scripts/check_bundle.py", str(directory)]
-    if revision:
-        check.extend(["--dev-revision", revision])
-    subprocess.run(check, check=True)
+    args = ["--dev-revision", revision] if revision else []
+    subprocess.run([sys.executable, "scripts/check_bundle.py", str(directory), *args], check=True)
 
 
-@pytest.mark.parametrize("origin", [None, "", "http://example.test", "https://x.test/path", "https://x.test/'", "https://x.test:99999", "https://x.test:0", "https://x.test?query", "https://user@x.test"])
-def test_rejects_invalid_or_mixed_origins(tmp_path, origin):
+INVALID_ORIGINS = ["", "http://example.test", "https://x.test/path", "https://x.test/'", "https://x.test:99999", "https://x.test:0", "https://x.test?query", "https://user@x.test"]
+INVALID_DNS_ORIGINS = ["https://.", "https://-foo..bar", "https://foo-.bar", "https://foo..bar", "https://foo", "https://[::1]", "https://foo.bar/", "https://" + "a" * 64 + ".test"]
+@pytest.mark.parametrize("kwargs", [
+    *[dict(dev_revision="a" * 40, staging_origin=origin) for origin in [None, *INVALID_ORIGINS]],
+    *[dict(production_origin=origin) for origin in INVALID_ORIGINS + INVALID_DNS_ORIGINS],
+    dict(staging_origin="https://staging.example.test"),
+    dict(dev_revision="a" * 40, production_origin="https://prod.example.test", staging_origin="https://staging.example.test"),
+])
+def test_rejects_invalid_or_mixed_origins(tmp_path, kwargs):
     from scripts.build_hosted import build_hosted
-    cases = [dict(dev_revision="a" * 40, staging_origin=origin), dict(dev_revision="a" * 40, production_origin="https://prod.example.test", staging_origin="https://staging.example.test")]
-    if origin is not None:
-        cases += [dict(production_origin=origin), dict(staging_origin=origin)]
     for builder in (bundle.build, build_hosted):
-        for kwargs in cases:
-            with pytest.raises(ValueError):
-                builder(tmp_path / "dist", **kwargs)
+        with pytest.raises(ValueError):
+            builder(tmp_path / "dist", **kwargs)
     assert not (tmp_path / "dist").exists()
