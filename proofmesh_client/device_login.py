@@ -5,7 +5,9 @@ import base64
 import hmac
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -19,6 +21,13 @@ from urllib.request import Request
 from . import __version__, network, stdio, verifier_installer
 from .util import atomic_write
 from .validation import validate_host_url
+from .verifier_installer import (
+    AUTO_IMAGE,
+    AUTO_NOTICE,
+    COMPOSE,
+    DEV_AUTO_ERR,
+    WATCHTOWER_IMAGE,
+)
 
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
 VERIFIER_NOTICE = (
@@ -59,27 +68,21 @@ def enrollment_token(setup, role, name):
     return "pm_device_" + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
 
 
+_POLLABLE_STATIC = frozenset({
+    "/api/tasks", "/api/dispatch/queue", "/api/cluster/live",
+    "/api/leaderboard", "/api/verifiers", "/api/v4/projects",
+})
+
+
 def _pollable_path(ep):
-    if ep in (
-        "/api/tasks",
-        "/api/dispatch/queue",
-        "/api/cluster/live",
-        "/api/leaderboard",
-        "/api/verifiers",
-        "/api/research/projects",
-        "/api/v4/projects",
-    ):
+    if ep in _POLLABLE_STATIC:
         return True
     if ep.startswith("/api/tasks/"):
         t = ep[11:]
-        return bool(t) and not t.startswith("/") and (
-            "/" not in t or (t.count("/") == 1 and t.endswith(("/explorations", "/notes")))
-        )
+        return bool(t) and not t.startswith("/") and ("/" not in t or (t.count("/") == 1 and t.endswith("/notes")))
     if ep.startswith("/api/v4/projects/"):
         p = ep[17:].split("/")
-        return all(p) and (
-            len(p) == 1 or (len(p) in (2, 3) and p[1] in ("work", "deliveries", "knowledge"))
-        )
+        return all(p) and (len(p) == 1 or (len(p) in (2, 3) and p[1] in ("work", "deliveries", "knowledge")))
     return False
 
 
@@ -95,12 +98,30 @@ def request(url, path, token=None, data=None):
         return json.load(reply)
 
 
+def _error_detail(exc):
+    return stdio._redacted_hint(stdio.error_json(exc))
+
+
 def authorize(url, roles):
-    flow = request(
-        url,
-        "/auth/github/device/start",
-        data=json.dumps({"roles": sorted(roles)}).encode(),
-    )
+    try:
+        flow = request(
+            url,
+            "/auth/github/device/start",
+            data=json.dumps({"roles": sorted(roles)}).encode(),
+        )
+    except HTTPError as exc:
+        if exc.code in (400, 403):
+            detail = _error_detail(exc)
+            exc.close()
+            if exc.code == 400:
+                suffix = f"（{detail}）" if detail else ""
+                raise ValueError(
+                    f"无法发起设备授权{suffix}，请检查站点配置或升级客户端"
+                ) from None
+            raise ValueError(
+                f"无法发起设备授权：{detail or '当前站点未开放授权或权限不足'}"
+            ) from None
+        raise
     uri = flow.get("verification_uri") or "https://github.com/login/device"
     minutes = max(1, int(flow["expires_in"]) // 60)
     print(
@@ -116,11 +137,23 @@ def authorize(url, roles):
         try:
             result = request(url, "/auth/github/device/poll", data=data)
         except HTTPError as exc:
-            if exc.code != 429:
-                raise
-            exc.close()
-            interval += 5
-            continue
+            if exc.code == 429:
+                exc.close()
+                interval += 5
+                continue
+            if exc.code in (400, 403):
+                body = stdio.error_json(exc)
+                if exc.code == 403 and body.get("error") == "no requested role granted":
+                    raise
+                detail = _error_detail(exc)
+                exc.close()
+                if exc.code == 400:
+                    suffix = f"（{detail}）" if detail else ""
+                    raise ValueError(
+                        f"设备授权码已失效或服务端已重启{suffix}，请重新运行登录命令"
+                    ) from None
+                raise ValueError(f"授权失败：{detail or '授权被拒绝或权限不足'}") from None
+            raise
         if result["status"] == "approved":
             return result
         if result["status"] == "slow_down":
@@ -190,8 +223,8 @@ def login(args):
             always_probe=not network.is_loopback(url),
         )
         if "verifier" in modes:
-            if auto_upgrade is True and verifier_installer.is_dev_build(__version__):
-                raise ValueError(verifier_installer.DEV_AUTO_ERR)
+            if auto_upgrade is True and _is_dev():
+                raise ValueError(DEV_AUTO_ERR)
             preflight_verifier(url)
         print("[2/3] 检查设备授权", flush=True)
     else:
@@ -350,7 +383,9 @@ def show_config(url, role, path, proxy=None):
         name += "-dev"
     command, *argv = client_command()
     argv += ["mcp", "--url", url + "/mcp"]
-    if proxy:
+    if proxy and "@" in urlsplit(proxy).netloc:
+        print("已从 MCP 配置中省略带凭据的代理地址，请用 HTTPS_PROXY 配置认证代理。", file=sys.stderr)
+    elif proxy:
         argv += ["--proxy", proxy]
     argv += ["--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
@@ -405,26 +440,62 @@ def finish_install(url, paths, modes, proxy=None, auto_upgrade=None):
     return int(failed)
 
 
-def _draft_enroll(url, token=None):
-    try:
-        return request(url, "/v1/draft/enroll", token, b"{}")
-    except HTTPError as exc:
-        exc.close()
-        if token is None and exc.code == 401:
-            return None
-        if exc.code in (404, 405, 502, 503):
+def _worker_enroll(url, token=None):
+    last_code = None
+    for ep in ("/v1/enroll", "/v1/draft/enroll"):
+        try:
+            return request(url, ep, token, b"{}")
+        except HTTPError as exc:
+            code = exc.code
+            if token is None and code == 401:
+                exc.close()
+                return None
+            if code in (404, 405):
+                exc.close()
+                last_code = code
+                continue
+            if code in (502, 503):
+                exc.close()
+                raise ValueError(f"当前站点尚未启用独立验证服务（HTTP {code}）") from None
+            raise
+        except json.JSONDecodeError:
             raise ValueError(
-                f"当前站点尚未启用独立草稿验证服务（HTTP {exc.code}）"
+                "当前站点尚未启用独立验证服务（返回非 JSON 响应，请检查反向代理 /v1/* 配置）"
             ) from None
-        raise
+    raise ValueError(f"当前站点尚未启用独立草稿验证服务（HTTP {last_code}）")
+
+
+_draft_enroll = _worker_enroll
 
 
 def preflight_verifier(url):
     if not url.startswith("https://"):
         raise ValueError("安装 Verifier 需要 HTTPS 站点")
-    version = verifier_installer.check_docker()
-    _draft_enroll(url)
-    print(f"  Docker Compose v{version} 可用")
+    if not shutil.which("docker"):
+        raise ValueError("未找到 docker，请先安装 Docker 和 Docker Compose v2（>= 2.17）")
+    try:
+        ver = subprocess.run(
+            ["docker", "compose", "version", "--short"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        m = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", ver.stdout or ver.stderr) if ver.returncode == 0 else None
+        if not m or (int(m.group(1)), int(m.group(2))) < (2, 17):
+            raise ValueError("需要 Docker Compose v2（>= 2.17），请安装或升级 docker-compose-plugin")
+        info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Docker 环境检查失败，请确认 Docker 已启动并可访问") from exc
+    if info.returncode != 0:
+        if "permission denied" in (info.stderr + info.stdout).lower():
+            raise ValueError("当前用户无权访问 Docker，请执行 sudo usermod -aG docker $USER 后重新登录")
+        raise ValueError("Docker 守护进程未启动，请先启动 Docker Desktop 或 dockerd")
+    _worker_enroll(url)
+    print(f"  Docker Compose v{m.group(0)} 可用")
+
+
+def _is_dev(image=None):
+    return verifier_installer.is_dev_build(__version__, image, compose_text=COMPOSE)
 
 
 def install_verifier(url, path, *, auto_upgrade=None):
@@ -432,7 +503,8 @@ def install_verifier(url, path, *, auto_upgrade=None):
         url,
         path,
         auto_upgrade=auto_upgrade,
-        enroll_fn=_draft_enroll,
+        enroll_fn=_worker_enroll,
+        compose_text=COMPOSE,
         version=__version__,
         sleep_fn=time.sleep,
     )
@@ -464,7 +536,7 @@ def add_login(commands):
         dest="auto_upgrade",
         action="store_true",
         default=None,
-        help="opt in to hourly Watchtower auto-upgrades",
+        help="enable hourly Watchtower updates (default for new stable Verifier installs)",
     )
     up.add_argument(
         "--no-auto-upgrade",
