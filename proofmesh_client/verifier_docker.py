@@ -14,6 +14,7 @@ from .verifier_config import (
     _legacy_rollback_env,
 )
 
+COMPOSE_PULL_TIMEOUT_S = 600
 _OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}$")
 _OWNER_RE = re.compile(r"^\d+:\d+$")
 _SNAP_HEADER_RE = re.compile(r"^([0-7]{3,4}):(\d+):(\d+)$")
@@ -213,6 +214,26 @@ def _run_quietly(cmd, env, timeout):
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _ensure_image(project, pull_files, env, *, pinned, auto):
+    """Only pinned images may skip a pull when present locally."""
+    if not auto and pinned and _run_quietly(["docker", "image", "inspect", pinned], None, 15):
+        return
+
+    print("正在拉取 Verifier 镜像（首次含 Lean + Mathlib 约数 GB）...", flush=True)
+    pull_cmd = _compose_cmd(project, pull_files) + ["pull"]
+    try:
+        subprocess.run(pull_cmd, env=env, check=True, timeout=COMPOSE_PULL_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(
+            f"拉取 Verifier 镜像超时（超过 {COMPOSE_PULL_TIMEOUT_S} 秒），"
+            "请检查网络或镜像源，凭据已保留，可直接重试。"
+        ) from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(
+            "拉取 Verifier 镜像失败，请检查网络或镜像源，凭据已保留，可直接重试。"
+        ) from exc
 
 
 def _stop_watchtower_safely(project, rm_files, env):

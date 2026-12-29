@@ -82,7 +82,7 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 在已启用独立验证服务（`/v1/enroll`，兼容回退 `/v1/draft/enroll`）的 HTTPS 站点，启动 Docker（含 Compose v2 ≥ 2.17），运行一键安装命令选择 `4`（或传入 `verifier`，也可同时选择其他角色）。安装器复用或申请 `draft_verifier` 令牌，拉取预编译 Lean + Mathlib 镜像（首次约数 GB），等待容器健康检查与 `/v1/enroll`（或 `/v1/draft/enroll`）就绪确认。
 
 - **正式渠道新装默认启用 Watchtower 自动升级**。Watchtower 挂载 `/var/run/docker.sock`，具备等同宿主机 root 级别的 Docker 管理权限。它每小时检查当前 Compose 项目的 Verifier，跟踪浮动标签 `participant-v3`，升级时最长等待 780 秒排空。
-  - **需要固定版本时**，每次运行安装脚本都传入 `verifier --no-auto-upgrade`（PowerShell 用 `-NoAutoUpgrade verifier`）。安装器使用 [`compose.yml`](proofmesh_client/installers/compose.yml) 锁定的镜像（当前为 `participant-v3.5.3`），后续重跑脚本手动升级。
+  - **需要固定版本时**，每次运行安装脚本都传入 `verifier --no-auto-upgrade`（PowerShell 用 `-NoAutoUpgrade verifier`）。安装器使用 [`compose.yml`](proofmesh_client/installers/compose.yml) 锁定的镜像，后续重跑脚本手动升级。
   - **正式渠道交互安装或重装**时，未指定开关会显示 `[Y/n]`。回车或读到 EOF 都会启用自动升级，即使上次选择了固定版本。输入 `n` 或 `no` 可关闭。
   - **正式渠道非交互安装**时，未指定开关则新装启用，重装沿用原选择。安装器检查凭据目录中的文件。有 `participant.auto-upgrade.yml` 表示开启，仅有 `participant.json` 而无该文件表示关闭，两者都没有则按新装处理。
   - 显式开启用 `verifier --auto-upgrade`（PowerShell 用 `-AutoUpgrade verifier`）。显式开关会跳过询问。DEV 渠道仅支持固定镜像，拒绝开启自动升级。
@@ -110,6 +110,8 @@ python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/
 - `doctor`：未传 `--url` 时仅检查 Python 3.11+；传入 `--url` 时执行 DNS 与代理/直连双路诊断，并校验 `/api/health`、`/api/runtime`（验证节点凭据还会校验 `/v1/enroll` / `/v1/draft/enroll` 的隔离与 L1 就绪状态）。
 - `api`：默认 `GET`，传入 `--data JSON` 时 `POST`；路径须以单个 `/` 开头。
 - `mcp`：也可直接运行 `proofmesh-mcp-stdio`。`--url` 接受站点根地址或完整 `/mcp` 路径；通过 `--token-file`、`--token-env`（默认 `PROOFMESH_TOKEN`）或 `--token` 提供凭据；`--proxy` 或 `PROOFMESH_PROXY` 控制代理；`--max-calls` / `--max-minutes`（或 `PROOFMESH_MAX_CALLS` / `PROOFMESH_MAX_MINUTES`）限制本地预算并放行已验证提交与必要交接；`--auto-release`（或 `PROOFMESH_AUTO_RELEASE=1`）在退出时尝试保存并释放持有的节点租约（待确认提交除外）。
+
+`mcp` 配好凭据并选定网络路径后，每隔 60–90 秒检查一次连接。最近 60 秒内已有成功请求时跳过本轮，否则向同一 Host 发送带 `id` 的 MCP `ping`。支持此协议的 Host 只刷新内存中的在线状态。保活不续租、不占用工具调用预算，也不会向 Agent 输出响应。遇到限流或网络故障时退避，认证被拒或标准输入关闭时停止。
 
 ## 连接失败排查
 

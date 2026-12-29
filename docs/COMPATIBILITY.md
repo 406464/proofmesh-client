@@ -11,7 +11,7 @@
 | 运行环境 | Python 3.11+（零第三方依赖） | 安装 Verifier（菜单 4）另需已启动的 Docker 与 Docker Compose v2（≥ 2.17） |
 | 正式分发渠道名 | `v3-dist` / 同域 `/client/v3/` | `v3` 为保留的渠道与安装目录名（`ProofMesh/v3`），承载 4.x 制品，不代表包版本 |
 | 登录与凭据协议 | GitHub Device Flow → Host 签发角色 PAT（`pmt_...`） | 仅调用 `/auth/github/device/start` 与 `/auth/github/device/poll`（读取 `issued`）；拒绝 `device_token_version == 1`，不调用 `/api/github/join` 或 `/auth/github/device/activate` |
-| Verifier 接入协议 | HTTPS + `/v1/enroll`（兼容 `/v1/draft/enroll`）+ `pm-worker --service` | 内置 `compose.yml` 锁定 `participant-v3.5.3`，与 Engine `deploy/verifier/compose.yml` 一致；若站点未返回 `worker_alias`，安装器拒绝破坏现有容器 |
+| Verifier 接入协议 | HTTPS + `/v1/enroll`（兼容 `/v1/draft/enroll`）+ `pm-worker --service` | 内置 [Compose 模板](../proofmesh_client/installers/compose.yml) 锁定[参与者候选](participant-engine-lock.md)的固定镜像，与 Engine `deploy/verifier/compose.yml` 一致；若站点未返回 `worker_alias`，安装器拒绝破坏现有容器 |
 
 目标 Host 须分别实测登录、MCP 工具目录和 Verifier 通信，不能仅从 Engine 主版本号推断就绪。CI 通过两类端到端检查覆盖协议：`engine-smoke` 使用固定提交的 v4 Rust Engine（`pm-host`）与 PostgreSQL 16 验证 MCP 代理握手与工具调用；`participant-smoke` 使用固定 v4 `pm-host` 与 `ProofMesh-Verifier` 在真实 Lean + Mathlib 环境下验证打包制品与 Verifier 安装流程。
 
@@ -32,6 +32,14 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
   2. 运行 [README](../README.md#快速接入) 中的安装命令；新 `client.pyz` 安装到独立的 `ProofMesh/v3` 目录，凭据按 Host 与成员隔离存放（详见 [凭据路径与权限](../README.md#凭据路径与权限)）。
   3. 重跑安装器时会按同一 Host 校验已有设备凭据，单账号且所选角色均有效时自动跳过登录，更换账号使用 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。客户端不会自动向其他站点发送旧版令牌或显式单角色 `login` 产生的独立文件。
   4. 将 Agent 配置中的 `mcp PROFILE` 替换为终端输出的 `mcp --url ... --token-file ...`，启动 Agent 核对 `initialize`、`tools/list` 与身份；确认无误后再按原平台方式清理旧 systemd 服务、计划任务、keyring、DPAPI、profile 和组件账本。
+
+### 重新授权和中断恢复
+
+普通安装发现已保存的 PAT 与成员或角色不符时会停止。核对账号和站点后，使用安装器的 `--reauthorize`（PowerShell 使用 `-Reauthorize`）重新授权。已验证有效的角色会保留原凭据。独立的 `--token-out` 文件仍须选择新路径。
+
+替换时客户端先将旧文件移到同目录的 `.<文件名>.conflict-*`，核验后再发布新文件。多角色写入失败会尝试逆序回滚。进程中途退出可能留下冲突副本或部分已更新的文件，持有旧文件写入句柄的程序仍能继续写入。
+
+恢复前先停止相关安装器和写入程序。将冲突副本视为私密凭据，勿打印或上传。仅当原路径空缺、能确认唯一副本的来源且它是私有普通文件时，才将其移回原名，避免覆盖已有文件。POSIX 上确认权限为 `600`。如原路径已被占用或副本来源不明，保留各版本并在账号页核对、撤销不再使用的凭据，再重新授权。Windows 上请保留目录中的 `.proofmesh.lock`。
 
 ### 相对 2.x 的命令变化
 

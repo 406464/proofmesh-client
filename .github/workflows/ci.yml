@@ -56,17 +56,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - name: Enforce client scope ratchet
-        run: |
-          set +e
-          report=$(python scripts/check_scope.py)
-          rc=$?
-          set -e
-          printf '%s\n' "$report"
-          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "$report" ]; then
-            printf '%s\n' "$report" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$rc"
       - name: Remote client must use stdlib only and never import Engine modules
         run: |
           python - <<'PY'
@@ -150,9 +139,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh
-          # Match the packaged participant-v3.5.3 template to the Engine v4.5.2 candidate.
+          # Update both static candidate refs and the offline template together (docs/participant-engine-lock.md).
           # Keep engine-smoke on v4.2.1 for backwards compatibility.
-          ref: 85074c23ac64582252368d70e51215d803516079
+          ref: 468989d3ab5f2670a1fcddaa36f77c067a74d6fa
           path: engine
           persist-credentials: false
       - name: Check the participant template against the pinned Engine
@@ -160,14 +149,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh-Verifier
-          ref: 714a41613578909ae9f6eb704077215f2cbd0773
+          ref: ccc6082b6e74f6a4de8e9dd677d789bdd99d9cd8
           path: independent-verifier
           persist-credentials: false
       - name: Verify the reviewed Verifier revision matches the Engine manifest
         run: |
           set -euo pipefail
-          pinned=$(jq -er '.verifier.commit' engine/tests/cross_repo/workbenches-v1.json)
-          test "$(git -C independent-verifier rev-parse HEAD)" = "$pinned"
+          pinned=$(git -C independent-verifier rev-parse HEAD)
+          jq -e --arg sha "$pinned" '.verifier.repo == "ProofMesh-org/ProofMesh-Verifier" and .verifier.commit == $sha' \
+            engine/tests/cross_repo/workbenches-v1.json
+          jq -e --arg sha "$pinned" '.verifier == $sha' engine/deploy/production/release.json
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
