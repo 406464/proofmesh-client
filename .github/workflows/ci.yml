@@ -141,7 +141,7 @@ jobs:
           repository: ProofMesh-org/ProofMesh
           # Update both static candidate refs and the offline template together (docs/participant-engine-lock.md).
           # Keep engine-smoke on v4.2.1 for backwards compatibility.
-          ref: be5bfa6f416122eb76f90b8c0eef2ce00fdc3b7e
+          ref: 85074c23ac64582252368d70e51215d803516079
           path: engine
           persist-credentials: false
       - name: Check the participant template against the pinned Engine
@@ -149,7 +149,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh-Verifier
-          ref: adf71eecd2c5a94566b1de1f448395488a374b38
+          ref: 714a41613578909ae9f6eb704077215f2cbd0773
           path: independent-verifier
           persist-credentials: false
       - name: Verify the reviewed Verifier revision matches the Engine manifest
