@@ -44,7 +44,9 @@ from .verifier_config import (
     resolve_auto_upgrade_mode,
 )
 from .verifier_docker import (
+    COMPOSE_PULL_TIMEOUT_S,
     _can_bind_secret,
+    _ensure_image,
     _inspect_verifier,
     _redact_logs,
     _restore_secret_volume,
@@ -55,7 +57,6 @@ from .verifier_docker import (
     _write_secret_volume,
 )
 
-COMPOSE_PULL_TIMEOUT_S = 600
 _WORKER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 __all__ = [
@@ -201,36 +202,8 @@ def install_verifier(
                 atomic_write, cand_auto, json.dumps(build_auto_upgrade_config(project))
             )
 
-        cached = False
-        if not auto and pinned:
-            try:
-                cached = (
-                    subprocess.run(
-                        ["docker", "image", "inspect", pinned],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=15,
-                    ).returncode
-                    == 0
-                )
-            except (OSError, subprocess.SubprocessError):
-                cached = False
-
-        if not cached:
-            print("正在拉取 Verifier 镜像（首次含 Lean + Mathlib 约数 GB）...", flush=True)
-            pull_files = [cand_compose] + ([cand_auto] if auto else [])
-            pull_cmd = _compose_cmd(project, pull_files) + ["pull"]
-            try:
-                subprocess.run(pull_cmd, env=env, check=True, timeout=COMPOSE_PULL_TIMEOUT_S)
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError(
-                    f"拉取 Verifier 镜像超时（超过 {COMPOSE_PULL_TIMEOUT_S} 秒），"
-                    "请检查网络或镜像源，凭据已保留，可直接重试。"
-                ) from exc
-            except (OSError, subprocess.CalledProcessError) as exc:
-                raise ValueError(
-                    "拉取 Verifier 镜像失败，请检查网络或镜像源，凭据已保留，可直接重试。"
-                ) from exc
+        pull_files = [cand_compose] + ([cand_auto] if auto else [])
+        _ensure_image(project, pull_files, env, pinned=pinned, auto=auto)
 
         # Phase 2: probe Mode A bind secret or atomically snapshot & write Mode B volume.
         token_file = path.resolve()
@@ -261,7 +234,6 @@ def install_verifier(
                 auto_file
             ]
             _stop_watchtower_safely(project, rm_files, env)
-            container_touched = True
 
         container_touched = True
         print(
