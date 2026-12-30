@@ -193,6 +193,25 @@ def test_doctor_redacts_host_credential_families_and_bearer(fake_host, monkeypat
             assert placeholder not in captured.out + captured.err
 
 
+@pytest.mark.parametrize("snippet", [
+    'Bearer "OPAQUE"',
+    "Authorization: token OPAQUE",
+    'Authorization: Basic OPAQUE+/==',
+    '{"access_token": "OPAQUE"}',
+    'PROOFMESH_TOKEN=OPAQUE',
+    "token=Bearer OPAQUE",
+    "token='Bearer OPAQUE'",
+    "token=OPAQUE&next=ok",
+])
+def test_feedback_masks_tokens_in_pasted_configuration(snippet):
+    from proofmesh_client.planner import _reply_summary
+
+    summary = _reply_summary(f"已处理 {snippet} 请重试", "unrelated")
+    assert "OPAQUE" not in summary
+    assert summary.startswith("已处理 ") and summary.endswith(" 请重试")
+    assert "[已隐藏]" in summary
+
+
 @pytest.mark.parametrize(
     ("capabilities", "member_id"),
     [(["planner"], "m1"), (["planner_flow"], None)],
