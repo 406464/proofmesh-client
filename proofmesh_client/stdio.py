@@ -79,19 +79,20 @@ def open_query(request, timeout, *, retryable):
     """Only replay an explicitly allowed read once, within its original timeout."""
     deadline = time.monotonic() + timeout
     try:
-        return opener.open(request, timeout=timeout)
+        return network.open_request(opener, request, timeout)
     except HTTPError as exc:
         delay = (exc.headers or {}).get("Retry-After", "").strip()
         if exc.code != 429 or not retryable or not re.fullmatch("0?[12]", delay) or deadline - time.monotonic() <= int(delay):
             raise
         if http_error_details(exc)[1]["error"] == "compression_required":
             raise
-        exc.close()
         time.sleep(int(delay))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            # The caller still needs the original 429 for its diagnostic.
             raise
-    return opener.open(request, timeout=remaining)
+        exc.close()
+    return network.open_request(opener, request, remaining)
 
 
 def budget_exceeded_message(args, started, calls):
@@ -495,7 +496,7 @@ def main(argv=None):
     parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
     add_credentials(parser)
     parser.add_argument("--proxy", default=None,
-                        help="network proxy mode: auto, direct, system, or http(s)://host:port")
+                        help="network proxy mode: auto, direct, system, or http://host:port")
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
@@ -517,6 +518,8 @@ def main(argv=None):
         selection = configure_network(args.url, args.proxy, quiet=True)
         if selection.fallback_reason:
             print(f"ProofMesh MCP: {selection.fallback_reason}，已自动切换直连", file=sys.stderr)
+    except network.UnsupportedHTTPSProxy as exc:
+        parser.error(str(exc))
     except ValueError as exc:
         selection = None
         print(f"ProofMesh MCP warning: {exc}", file=sys.stderr)

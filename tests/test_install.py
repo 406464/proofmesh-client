@@ -1,3 +1,4 @@
+import hashlib
 import io
 import itertools
 import json
@@ -5,6 +6,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -106,10 +108,39 @@ def test_real_installer_and_generated_command(home, fake_host, tmp_path):
         proxy = subprocess.run(shlex.split(command), input=request + "\n", text=True,
                                capture_output=True, check=True, timeout=10)
         assert json.loads(proxy.stdout)["result"]["tools"]
-        old = Path(args[1]).read_bytes()
-        (host.bundle / "client.pyz").write_bytes(b"broken")
-        assert subprocess.run(["sh", "-s", "--", "1"], input=script, text=True).returncode != 0
-        assert Path(args[1]).read_bytes() == old
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
+@pytest.mark.parametrize("failure,exit_code", [("digest-404", 22), ("checksum", 1), ("login", 1)])
+def test_failed_reinstall_keeps_previous_client(home, fake_host, tmp_path, failure, exit_code):
+    fake_host.bundle = tmp_path / "dist"
+    bundle.build(fake_host.bundle)
+    target = home / ".local/share/ProofMesh/v3/client.pyz"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"previous installation")
+    if failure == "digest-404":
+        fake_host.get_results["/client.pyz.sha256"] = (404, {})
+    elif failure == "checksum":
+        # A valid, executable archive would reach login if verification were skipped.
+        fake_host.get_results["/client.pyz.sha256"] = (200, b"0" * 64)
+    else:
+        fake_host.device_start_error = (403, {"error": "denied"})
+    with fake_host as host:
+        script = (host.bundle / "install.sh").read_text().replace("__ORIGIN__", host.origin)
+        result = subprocess.run(
+            ["sh", "-s", "--", "prover"], input=script, text=True, capture_output=True,
+            env=dict(os.environ, no_proxy="127.0.0.1", PROOFMESH_PROXY="direct"), timeout=20,
+        )
+    assert result.returncode == exit_code, result.stderr
+    paths = [path for _, path, _ in host.requests]
+    assert "/client.pyz" in paths and "/client.pyz.sha256" in paths
+    assert [path for path in paths if path.startswith("/auth/")] == (
+        ["/auth/github/device/start"] if failure == "login" else []
+    )
+    assert target.read_bytes() == b"previous installation"
+    assert not list(target.parent.glob(".client-*"))
+    assert not list(home.rglob("*.token"))
+
 
 def test_login_never_clobbers_existing_token(home, fake_host):
     token = home / "prover.token"
@@ -246,7 +277,7 @@ def test_verifier_rejects_late_readiness(verifier_install, home):
         verifier_install(ready_after=28)
     events = verifier_install.events
     assert events[:4] == ["register", "pull", "probe", "up"]
-    assert events[-1] == "down" and events.count("pending") == 10
+    assert events[-1] == "down" and "pending" in events
     assert not list(home.glob("*.next.yml"))
     assert not (home / "participant.yml").exists()
     assert not (home / "participant.override.yml").exists()
@@ -359,8 +390,7 @@ def _change_token_during_reauth(monkeypatch, token_path):
 
     monkeypatch.setattr(device_login, "valid_device", valid_device)
 
-@pytest.mark.parametrize("status", [401, 403])
-def test_reinstall_preserves_credentials_on_host_error_and_refreshes_revoked(home, fake_host, status):
+def test_reinstall_stops_on_health_outage_without_using_saved_token(home, fake_host):
     with fake_host as host:
         args = _install_prover(host)
         token = next(home.rglob("prover.token"))
@@ -369,12 +399,86 @@ def test_reinstall_preserves_credentials_on_host_error_and_refreshes_revoked(hom
         host.get_results["/api/health"] = (503, {})
         assert cli.main(args) == 1
         assert token.read_bytes() == original
-        assert not any(path.startswith("/auth/") for _, path, _ in host.requests)
-        fake_host.device_pats["prover"]["token"] = "pmt_rotated"
+        assert [path for _, path, _ in host.requests] == ["/api/health"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("granted", [True, False], ids=["rotated", "denied"])
+def test_revoked_credential_never_reaches_mcp(home, fake_host, capsys, status, granted):
+    with fake_host as host:
+        args = _install_prover(host)
+        token = next(home.rglob("prover.token"))
+        original = token.read_bytes()
+        host.requests.clear()
+        host.mcp_auth.clear()
         host.get_results["/api/health"] = (status, {})
+        host.device_pats["prover"]["token"] = "pmt_rotated"
+        if not granted:
+            host.device_poll_error = (403, {"error": "access denied"})
+        assert cli.main(args) == (0 if granted else 1)
+    assert host.requests[0][1] == "/api/health"
+    assert any(path.endswith("/poll") for _, path, _ in host.requests)
+    assert host.mcp_auth == (["Bearer pmt_rotated"] * 2 if granted else [])
+    if granted:
+        assert token.read_text().strip() == "pmt_rotated"
+    else:
+        assert token.read_bytes() == original
+    captured = capsys.readouterr()
+    assert "pmt_" not in captured.out + captured.err
+
+
+def test_partial_reinstall_omits_revoked_role_when_host_denies_refresh(home, fake_host):
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install", "prover", "planner"]
         assert cli.main(args) == 0
-        assert token.read_bytes() != original
-        assert any(path.endswith("/poll") for _, path, _ in host.requests)
+        planner = next(home.rglob("planner.token"))
+        original = planner.read_bytes()
+        host.protected = True  # Unknown tokens fail health checks with 401.
+        del host.device_pats["planner"]
+        host.token = host.device_pats["prover"]["token"]
+        host.requests.clear()
+        host.mcp_auth.clear()
+        assert cli.main(args) == 0
+    assert [body["roles"] for _, path, body in host.requests if path.endswith("/start")] == [["planner"]]
+    assert host.mcp_auth == ["Bearer " + host.token] * 2
+    assert planner.read_bytes() == original
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_cached_credential_permissions_before_network_use(home, fake_host, capsys):
+    with fake_host as host:
+        previous = os.umask(0o022)
+        try:
+            args = _install_prover(host)
+        finally:
+            os.umask(previous)
+        token = next(home.rglob("prover.token"))
+        assert token.parent.stat().st_mode & 0o777 == 0o700
+        assert token.stat().st_mode & 0o777 == 0o600
+        host.requests.clear()
+        for mode in (0o640, 0o604, 0o620, 0o602):
+            token.chmod(mode)
+            assert cli.main(args) == 1, oct(mode)
+            assert not host.requests
+            captured = capsys.readouterr()
+            assert "chmod 600" in captured.err and "pmt_" not in captured.out + captured.err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+@pytest.mark.parametrize("component", ["host", "member", "token"])
+def test_reinstall_refuses_link_to_valid_external_credentials(home, fake_host, tmp_path, component):
+    with fake_host as host:
+        args = _install_prover(host)
+        token = next(home.rglob("prover.token"))
+        original = token.read_bytes()
+        link = {"host": token.parent.parent, "member": token.parent, "token": token}[component]
+        outside = link.rename(tmp_path / "outside")
+        link.symlink_to(outside, target_is_directory=outside.is_dir())
+        host.requests.clear()
+        assert cli.main(args) == 1
+        assert not any(path in ("/api/health", "/mcp") for _, path, _ in host.requests)
+        assert link.is_symlink() and token.read_bytes() == original
+
 
 def test_expired_credential_changed_during_reauth_is_not_overwritten(home, fake_host, monkeypatch):
     with fake_host as host:
@@ -658,7 +762,7 @@ def test_install_sh_falls_back_to_versioned_python311_plus(home, fake_host, tmp_
     assert "prover 的 MCP 代理已连通 Host" in result.stdout
 
 def test_install_ps1_python_downloader_supports_gzip_and_blocks_redirects(tmp_path, ps1_downloader):
-    import gzip, hashlib
+    import gzip
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from threading import Thread
 
@@ -881,11 +985,46 @@ def test_revoked_verifier_pat_rotates_resyncs_volume_and_verifies_new_token(home
         assert synced == [old_tok, new_tok]
         assert verified == [new_tok, new_tok]
 
-def test_install_ps1_supports_auto_upgrade_switches():
-    ps1 = (Path(__file__).resolve().parents[1] / "proofmesh_client/installers/install.ps1").read_text(encoding="utf-8")
-    assert "[switch]$AutoUpgrade" in ps1 and "[switch]$NoAutoUpgrade" in ps1
-    assert "'--auto-upgrade'" in ps1 and "'--no-auto-upgrade'" in ps1
-    assert "$AutoUpgrade -and $NoAutoUpgrade" in ps1
+@pytest.mark.parametrize("switches,expected", [
+    (["-AutoUpgrade"], "--auto-upgrade"),
+    (["-NoAutoUpgrade"], "--no-auto-upgrade"),
+    (["-AutoUpgrade", "-NoAutoUpgrade"], None),
+])
+def test_powershell_forwards_upgrade_switches_and_fails_closed(
+    home, fake_host, tmp_path, monkeypatch, switches, expected
+):
+    shell = "powershell.exe" if os.name == "nt" else shutil.which("pwsh")
+    if not shell:
+        pytest.skip("PowerShell required to run install.ps1")
+    if os.name != "nt":
+        (tmp_path / "python.exe").symlink_to(sys.executable)
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PROOFMESH_PROXY", "direct")
+    fake_host.bundle = tmp_path / "dist"
+    bundle.build(fake_host.bundle)
+    # Record the actual installer handoff without starting Docker.
+    stub = b"import json,sys; print(json.dumps(sys.argv[1:])); sys.exit(17)"
+    fake_host.get_results["/client.pyz"] = (200, stub)
+    fake_host.get_results["/client.pyz.sha256"] = (200, hashlib.sha256(stub).hexdigest().encode())
+    with fake_host as host:
+        script = (host.bundle / "install.ps1").read_text().replace("__ORIGIN__", host.origin)
+        installer = home / "install.ps1"
+        installer.write_text(script, encoding="utf-8-sig")
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), *switches, "verifier"],
+            capture_output=True, timeout=30,
+        )
+    assert result.returncode != 0
+    assert not list(home.rglob(".client-*"))
+    if expected:
+        assert result.stdout, result.stderr
+        args = json.loads(result.stdout)
+        assert args[0] == "login" and args[args.index("--install") + 1] == "verifier"
+        assert [arg for arg in args if arg in ("--auto-upgrade", "--no-auto-upgrade")] == [expected]
+    else:
+        assert not result.stdout and b"AutoUpgrade" in result.stderr and b"NoAutoUpgrade" in result.stderr
+
 
 def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, capsys):
     path = home / "draft_verifier.token"

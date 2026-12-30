@@ -56,15 +56,23 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Report client scale and check boundaries
+        shell: bash
+        run: python scripts/check_scope.py --head | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Remote client must use stdlib only and never import Engine modules
         run: |
           python - <<'PY'
           import importlib, pathlib, sys
           before = set(sys.modules)
-          for path in sorted(pathlib.Path("proofmesh_client").glob("*.py")):
-              if path.stem not in {"__main__", "bundle"}:
-                  name = "proofmesh_client" if path.stem == "__init__" else f"proofmesh_client.{path.stem}"
-                  importlib.import_module(name)
+          root = pathlib.Path("proofmesh_client")
+          for path in sorted(root.rglob("*.py")):
+              relative = path.relative_to(root)
+              if relative.as_posix() in {"__main__.py", "bundle.py"}:
+                  continue
+              parts = relative.with_suffix("").parts
+              if parts[-1] == "__init__":
+                  parts = parts[:-1]
+              importlib.import_module(".".join(("proofmesh_client", *parts)))
           leaked = sorted(m for m in sys.modules if m == "proofmesh" or m.startswith("proofmesh."))
           assert not leaked, f"Engine modules leaked: {leaked}"
           allowed = {"proofmesh_client"} | sys.stdlib_module_names | set(sys.builtin_module_names)
@@ -141,7 +149,7 @@ jobs:
           repository: ProofMesh-org/ProofMesh
           # Update both static candidate refs and the offline template together (docs/participant-engine-lock.md).
           # Keep engine-smoke on v4.2.1 for backwards compatibility.
-          ref: 468989d3ab5f2670a1fcddaa36f77c067a74d6fa
+          ref: 00260f08d5e3f019fac16be5b655fd9f35b00814
           path: engine
           persist-credentials: false
       - name: Check the participant template against the pinned Engine
@@ -149,7 +157,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh-Verifier
-          ref: ccc6082b6e74f6a4de8e9dd677d789bdd99d9cd8
+          ref: 066fdd166d8c0d1e2308b74af3d3081adbe96bdd
           path: independent-verifier
           persist-credentials: false
       - name: Verify the reviewed Verifier revision matches the Engine manifest

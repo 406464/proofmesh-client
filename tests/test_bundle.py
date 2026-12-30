@@ -2,9 +2,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
+from pathlib import Path
+
 import pytest
 
 from proofmesh_client import __version__
@@ -31,6 +34,11 @@ def test_bundle_is_deterministic_and_matches_manifest(tmp_path, origin):
     second = bundle.build(tmp_path / "two", production_origin=origin)
     assert (tmp_path / "one/client.pyz").read_bytes() == (tmp_path / "two/client.pyz").read_bytes()
     assert second == first
+    with zipfile.ZipFile(tmp_path / "one/client.pyz") as archive:
+        for name in ("install.sh", "install.ps1"):
+            assert archive.read("proofmesh_client/installers/" + name) == (tmp_path / "one" / name).read_bytes()
+        compose = Path("proofmesh_client/installers/compose.yml")
+        assert archive.read(compose.as_posix()) == compose.read_bytes().replace(b"\r\n", b"\n")
     assert (tmp_path / "one" / "client.pyz.sha256").read_text().strip() == first["files"]["client.pyz"]["sha256"]
     for name in first["files"]:
         data = (tmp_path / "one" / name).read_bytes()
@@ -45,9 +53,28 @@ def test_zipapp_contains_only_the_client_package(tmp_path):
         names = archive.namelist()
     assert "__main__.py" in names
     assert "proofmesh_client/stdio.py" in names
-    assert "proofmesh_client/verifier_installer.py" in names
-    assert "proofmesh_client/local_config.py" not in names
-    assert not any(name.startswith("proofmesh/") for name in names)
+    assert "proofmesh_client/bundle.py" not in names
+    assert all(name == "__main__.py" or name.startswith("proofmesh_client/") for name in names)
+
+
+def test_zipapp_imports_nested_client_package(tmp_path, monkeypatch):
+    import proofmesh_client
+
+    source = Path(proofmesh_client.__file__).resolve().parent
+    root = tmp_path / "proofmesh_client"
+    shutil.copytree(source, root, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(proofmesh_client, "__file__", str(root / "__init__.py"))
+    nested = root / "nested"
+    nested.mkdir()
+    (nested / "__init__.py").write_text("from .module import version\n", encoding="utf-8")
+    (nested / "module.py").write_text("from .. import __version__ as version\n", encoding="utf-8")
+    bundle.build(tmp_path / "dist")
+    result = subprocess.check_output(
+        [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+         "from proofmesh_client.nested import version; print(version)", str(tmp_path / "dist/client.pyz")],
+        text=True,
+    )
+    assert result.strip() == __version__
 
 
 def test_zipapp_runs_without_site_packages(tmp_path):
