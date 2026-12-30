@@ -64,7 +64,7 @@ class Cache:
         self.errors = {}
         self.files(shard((MODULE, b"new")))
 
-    def files(self, *blobs):
+    def files(self, *blobs, modules=None, layout="single-olean-v1", manifest=True):
         self.assets = [
             {"asset_id": i, "asset_name": f"part-{i}.olean.tar.gz", "size_bytes": len(data),
              "sha256": sha256(data).hexdigest(), "url": CDN + str(i)}
@@ -72,6 +72,29 @@ class Cache:
         ]
         self.blobs = {a["url"]: data for a, data in zip(self.assets, blobs)}
         self.snapshot["total_bytes"] = sum(map(len, blobs))
+        modules = {MODULE: b"new"} if modules is None else modules
+        self.snapshot["module_count"] = len(modules)
+        if manifest:
+            s = self.snapshot
+            doc = {k: s[k] for k in ("task_id", "merge_version", "lake_manifest_sha256",
+                                      "env_fingerprint_sha256", "slice", "module_count")}
+            doc.update(schema_version=1, lean_toolchain=s["toolchain"],
+                       shards=[{k: a[k] for k in ("asset_name", "size_bytes", "sha256")} for a in self.assets],
+                       modules=[dict(path=path, size_bytes=len(data),
+                                     module_name=path.removesuffix(".olean").replace("/", "."),
+                                     olean_sha256=sha256(data).hexdigest()) for path, data in modules.items()])
+            if layout is not None:
+                doc["artifact_layout"] = layout
+            self.set_manifest(doc)
+
+    def set_manifest(self, doc):
+        if self.assets[-1]["asset_name"] == olean.MANIFEST:
+            self.snapshot["total_bytes"] -= self.assets.pop()["size_bytes"]
+        raw = json.dumps(doc).encode()
+        self.assets.append(dict(asset_id=len(self.assets) + 1, asset_name=olean.MANIFEST,
+                                size_bytes=len(raw), sha256=sha256(raw).hexdigest(), url=CDN + "-manifest"))
+        self.blobs[self.assets[-1]["url"]] = raw
+        self.snapshot["total_bytes"] += len(raw)
 
     def rotate(self):
         assets = []
@@ -147,22 +170,21 @@ def test_host_does_not_redirect(fake_host, monkeypatch, capsys):
 
 def test_restore_multiple_shards_and_gnu_names(cache):
     mod = ("Demo/" * 24) + "X.olean"
-    cache.snapshot["module_count"] = 2
-    cache.files(shard((MODULE, b"new"), (mod, b"more")), shard(("Lesson/A.ir", b"ir"), (mod + ".server", b"index")))
+    cache.files(shard((MODULE, b"new")), shard((mod, b"more")), modules={MODULE: b"new", mod: b"more"})
     cache.rows.insert(0, dict(cache.snapshot, snapshot_id="older", merge_version=4))
     target = cache.lean / MODULE
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old")
     assert cache.pull("--slice", "allowlist") == 0
     assert target.read_bytes() == b"new"
-    assert (cache.lean / "Lesson/A.ir").read_bytes() == b"ir"
-    assert (cache.lean / (mod + ".server")).read_bytes() == b"index"
-    assert len(cache.calls) == 4
+    assert (cache.lean / mod).read_bytes() == b"more"
+    assert len(cache.calls) == 5
 
 
 @pytest.mark.parametrize("status", [401, 403, 410, 618])
 def test_expired_private_redirect_resumes_from_failed_shard(cache, capsys, status):
-    cache.files(shard((MODULE, b"new")), shard(("Lesson/A.ir", b"ir")), shard((MODULE + ".server", b"index")))
+    cache.files(shard((MODULE, b"new")), shard(("Lesson/B.olean", b"more")),
+                modules={MODULE: b"new", "Lesson/B.olean": b"more"})
     first, second, _ = cache.assets
     cache.errors[second["url"]] = (302, {"Location": REDIRECT})
     cache.errors[REDIRECT] = (status, {})
@@ -173,14 +195,12 @@ def test_expired_private_redirect_resumes_from_failed_shard(cache, capsys, statu
     assert cache.calls[1:] == [GRANT, first["url"], second["url"], REDIRECT, GRANT,
                                next_second["url"], next_third["url"]]
     assert (cache.lean / MODULE).read_bytes() == b"new"
-    assert (cache.lean / "Lesson/A.ir").read_bytes() == b"ir"
-    assert (cache.lean / (MODULE + ".server")).read_bytes() == b"index"
+    assert (cache.lean / "Lesson/B.olean").read_bytes() == b"more"
     out, err = capsys.readouterr()
     assert all(s not in out + err for s in (TOKEN, "secret", "private-ticket"))
 
 
 def test_multiple_expirations_but_only_one_retry_per_asset(cache, capsys):
-    cache.files(shard((MODULE, b"new")), shard(("Lesson/A.ir", b"ir")))
     first = cache.assets[0]["url"]
     a, b = cache.rotate()
     _, second = cache.rotate()
@@ -195,7 +215,6 @@ def test_multiple_expirations_but_only_one_retry_per_asset(cache, capsys):
 
 @pytest.mark.parametrize("fault", ["asset_id", "asset_name", "sha256", "sizes", "snapshot", "url", "body"])
 def test_reject_changed_renewal_before_install(cache, fault):
-    cache.files(shard((MODULE, b"new")), shard(("Lesson/A.ir", b"ir")))
     target = cache.lean / MODULE
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old")
@@ -221,7 +240,7 @@ def test_reject_changed_renewal_before_install(cache, fault):
     assert cache.calls[1:] == [GRANT, first["url"], second["url"], GRANT] + (
         [pending["url"]] if fault == "body" else [])
     assert target.read_bytes() == b"old"
-    assert not (cache.lean / "Lesson/A.ir").exists()
+    assert sorted(target.parent.iterdir()) == [target]
 
 
 @pytest.mark.parametrize("status", [401, 403, 429])
@@ -258,13 +277,14 @@ def test_no_renewal_for_public_or_unrelated_failure(cache, capsys, visibility, s
 
 def test_public_release_and_redirect_never_receive_member_header(cache, capsys):
     cache.snapshot.update(slice="base", task_id=None, project_id=None, scope_kind="base", visibility="public")
+    cache.files(shard((MODULE, b"new")))
     cache.rows.append(dict(cache.snapshot, snapshot_id="private", merge_version=6,
                            task_id="T", scope_kind="task", visibility="private"))
     cache.blobs[REDIRECT] = cache.blobs[cache.assets[0]["url"]]
     cache.assets[0]["url"] = PUBLIC
     cache.errors[PUBLIC] = (302, {"Location": REDIRECT})
     assert cache.pull("--slice", "base", task=False) == 0
-    assert cache.calls[-2:] == [PUBLIC, REDIRECT]
+    assert cache.calls[-3:] == [PUBLIC, REDIRECT, cache.assets[-1]["url"]]
     out, err = capsys.readouterr()
     assert all(s not in out + err for s in (TOKEN, "temporary-secret", PUBLIC))
 
@@ -326,7 +346,8 @@ def test_refuse_inconsistent_snapshot_selection(cache, fault):
 
 @pytest.mark.parametrize("fault", ["sha256", "truncated", "extra", "name", "asset_id", "module_count", "url"])
 def test_tamper_fails_and_cleans_partial_download(cache, fault, capsys):
-    cache.files(shard((MODULE, b"good")), shard(("Lesson/A.ir", b"ir")))
+    cache.files(shard((MODULE, b"new")), shard(("Lesson/B.olean", b"more")),
+                modules={MODULE: b"new", "Lesson/B.olean": b"more"})
     asset = cache.assets[1]
     url = asset["url"]
     if fault == "sha256":
@@ -340,7 +361,7 @@ def test_tamper_fails_and_cleans_partial_download(cache, fault, capsys):
     elif fault == "asset_id":
         asset["asset_id"] = 1
     elif fault == "module_count":
-        cache.snapshot["module_count"] = 2
+        cache.snapshot["module_count"] = 3
     else:
         cache.errors[url] = (403, {})
     assert cache.pull() == 1
@@ -366,6 +387,80 @@ def test_special_tar_members_rejected(cache, kind):
     assert not cache.lean.exists()
 
 
+@pytest.mark.parametrize("option", [{"manifest": False}, {"layout": None}])
+def test_old_snapshot_only_allowed_for_download(cache, capsys, option):
+    cache.files(shard((MODULE, b"new")), **option)
+    assert cache.pull() == 1
+    assert "清单" in capsys.readouterr().err
+    assert cache.pull("--force-toolchain") == 0
+    assert not (cache.root / ".lake").exists()
+    [folder] = cache.root.glob(".pm-olean-*-download")
+    assert (folder / "part-1.olean.tar.gz").read_bytes() == cache.blobs[cache.assets[0]["url"]]
+
+
+@pytest.mark.parametrize("options", [[], ["--force-toolchain"]])
+def test_unknown_layout_rejected(cache, capsys, options):
+    cache.files(shard((MODULE, b"new")), layout="other-layout")
+    assert cache.pull(*options) == 1
+    assert "single-olean-v1" in capsys.readouterr().err
+    assert not (cache.root / ".lake").exists()
+    assert not list(cache.root.glob(".pm-olean-*-download"))
+
+
+@pytest.mark.parametrize("suffix", [".olean.server", ".olean.private", ".ir", ".ir.sig", ".ir.private", ".ir.server"])
+def test_v1_refuses_extra_companion_in_archive(cache, capsys, suffix):
+    cache.files(shard((MODULE, b"new")), shard(("Lesson/A" + suffix, b"unexpected")))
+    assert cache.pull() == 1
+    assert "只支持单文件" in capsys.readouterr().err
+    assert not (cache.root / ".lake").exists()
+
+
+@pytest.mark.parametrize("name", ["A.olean.server", "A.olean.private", "A.ir", "A.ir.sig",
+                                   "A.ir.private", "A.ir.server", "a.OLEAN.SERVER", "a.Ir.SIG"])
+def test_companion_on_last_module_blocks_entire_batch(cache, capsys, monkeypatch, name):
+    modules = {"New/B.olean": b"x", "Lesson/C.olean": b"y", MODULE: b"new"}
+    cache.files(shard(*modules.items()), modules=modules)
+    (cache.lean / "Lesson").mkdir(parents=True)
+    (cache.lean / "Lesson/C.olean").write_bytes(b"old")
+    sidecar = cache.lean / "Lesson" / name
+    sidecar.write_bytes(b"old companion")
+    before = set(cache.root.rglob("*"))
+    monkeypatch.setattr(os, "replace", lambda *_: pytest.fail("replaced file before preflight"))
+    monkeypatch.setattr(os, "link", lambda *_: pytest.fail("created backup before preflight"))
+    assert cache.pull() == 1
+    assert "配套产物" in capsys.readouterr().err
+    assert set(cache.root.rglob("*")) == before
+    assert (cache.lean / "Lesson/C.olean").read_bytes() == b"old"
+    assert sidecar.read_bytes() == b"old companion"
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_linked_companion_never_followed(cache, capsys, dangling):
+    external = cache.root / "outside"
+    if not dangling:
+        external.write_bytes(b"outside")
+    link = cache.lean / "Lesson/A.olean.server"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(external)
+    except OSError:
+        pytest.skip("creating symlinks requires platform support")
+    assert cache.pull() == 1
+    assert "配套产物" in capsys.readouterr().err
+    assert link.is_symlink() and not (cache.lean / MODULE).exists()
+    assert not external.exists() if dangling else external.read_bytes() == b"outside"
+
+
+def test_other_module_and_unrelated_files_survive(cache):
+    for name in ("Other/A.olean.server", "Lesson/AA.ir", "Lesson/A.ir.backup", "Lesson/B.olean.private"):
+        path = cache.lean / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
+    assert cache.pull() == 0
+    assert (cache.lean / MODULE).read_bytes() == b"new"
+    assert sorted(p.read_bytes() for p in cache.lean.rglob("*") if p.is_file()) == [b"keep"] * 4 + [b"new"]
+
+
 def test_linked_destination_rejected(cache, tmp_path):
     outside = tmp_path / "external"
     outside.mkdir()
@@ -378,32 +473,30 @@ def test_linked_destination_rejected(cache, tmp_path):
 
 
 def test_install_error_restores_previous_files(cache, monkeypatch):
-    cache.files(shard((MODULE, b"new"), ("Lesson/A.ir", b"ir"), (MODULE + ".server", b"error")))
+    modules = {MODULE: b"new", "Other/B.olean": b"more", "Lesson/C.olean": b"error"}
+    cache.files(shard(*modules.items()), modules=modules)
     target = cache.lean / MODULE
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old")
     replace = os.replace
+    attempted = []
 
     def fail_last(src, dst):
-        if str(dst).endswith(".server"):
+        attempted.append(dst.name)
+        if dst.name == "C.olean":
             raise OSError("simulated")
         replace(src, dst)
 
     monkeypatch.setattr(os, "replace", fail_last)
     assert cache.pull() == 1
+    assert attempted == ["A.olean", "B.olean", "C.olean", "A.olean"]
     assert target.read_bytes() == b"old"
-    assert not (cache.lean / "Lesson/A.ir").exists()
+    assert not (cache.lean / "Other").exists()
 
 
 @pytest.mark.parametrize("fault", [None, "module", "digest", "shard", "task", "env"])
 def test_v1_manifest_checked_when_registered(cache, fault):
-    s = cache.snapshot
-    manifest = {k: s[k] for k in ("task_id", "merge_version", "lake_manifest_sha256",
-                                  "env_fingerprint_sha256", "slice", "module_count")}
-    manifest.update(schema_version=1, lean_toolchain=s["toolchain"],
-                    shards=[{k: cache.assets[0][k] for k in ("asset_name", "size_bytes", "sha256")}],
-                    modules=[{"path": MODULE, "size_bytes": 3, "module_name": "Lesson.A",
-                              "olean_sha256": sha256(b"new").hexdigest()}])
+    manifest = json.loads(cache.blobs[cache.assets[-1]["url"]])
     if fault == "module":
         manifest["modules"][0]["module_name"] = None
     elif fault == "digest":
@@ -414,8 +507,7 @@ def test_v1_manifest_checked_when_registered(cache, fault):
         manifest["task_id"] = "unrelated"
     elif fault == "env":
         manifest["env_fingerprint_sha256"] = "f" * 64
-    cache.files(cache.blobs[cache.assets[0]["url"]], json.dumps(manifest).encode())
-    cache.assets[1]["asset_name"] = olean.MANIFEST
+    cache.set_manifest(manifest)
     assert cache.pull() == int(fault is not None)
     assert (cache.lean / MODULE).exists() == (fault is None)
 
@@ -447,9 +539,9 @@ def test_proxy_failure_redacts_userinfo(cache, capsys):
 
 
 def test_expansion_limit_before_destination(cache, monkeypatch):
-    monkeypatch.setattr(archive, "MAX_EXPANDED", 512)
-    cache.files(shard((MODULE, b"A" * 1024)))
-    assert cache.snapshot["total_bytes"] < 512
+    monkeypatch.setattr(archive, "MAX_EXPANDED", 2048)
+    cache.files(shard((MODULE, b"A" * 4096)), modules={MODULE: b"A" * 4096})
+    assert cache.snapshot["total_bytes"] < 2048
     assert cache.pull() == 1
     assert not cache.lean.exists()
 

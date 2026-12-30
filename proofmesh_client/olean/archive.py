@@ -1,5 +1,6 @@
 """Validate a complete slice in private staging before replacing any Lake files."""
 
+import contextlib
 import gzip
 import hashlib
 import os
@@ -15,7 +16,7 @@ from .download import CacheError
 LEAN = Path(".lake/build/lib/lean")
 MAX_EXPANDED = 8 * 1024**3
 ZERO = bytes(tarfile.BLOCKSIZE)
-SUFFIX = re.compile(r"(.+)\.(olean|ir)(?:\.(private|server))?")
+COMPANIONS = (".olean.private", ".olean.server", ".ir", ".ir.sig", ".ir.private", ".ir.server")
 DEVICE = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", re.I)
 
 
@@ -26,10 +27,16 @@ def _path(name):
             or any(not p or p.startswith(".") or p.endswith((".", " "))
                    or DEVICE.fullmatch(p.split(".")[0].rstrip()) for p in parts)):
         raise CacheError("分片包含不安全的模块路径")
-    match = SUFFIX.fullmatch(parts[-1])
-    if not match or any(p.casefold() in {"audit", "root"} for p in (*parts[:-1], match[1])):
+    if not name.endswith(".olean"):
+        raise CacheError("v1 分片只支持单文件 .olean 模块，不能安装配套产物")
+    stem = parts[-1].removesuffix(".olean")
+    if any(p.casefold() in {"audit", "root"} for p in (*parts[:-1], stem)):
         raise CacheError("分片包含非预期的缓存文件")
-    return Path(*parts), "/".join([*parts[:-1], match[1]])
+    return Path(*parts)
+
+
+def _key(name):
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 def _read(stream, size):
@@ -63,21 +70,19 @@ def _members(stream):
 
 
 def unpack(shards, stage, module_count, expected=None):
-    files, names, modules, companions = {}, set(), set(), set()
+    files, names = {}, set()
     total = 0
     for shard in shards:
         before = len(files)
         with gzip.open(shard, "rb") as stream:
             for name, size in _members(stream):
-                rel, stem = _path(name)
-                key = unicodedata.normalize("NFC", name).casefold()
+                rel = _path(name)
+                key = _key(name)
                 total += size
-                if key in names or total > MAX_EXPANDED or len(files) >= 6 * module_count:
+                if key in names or total > MAX_EXPANDED or len(files) >= module_count:
                     raise CacheError("缓存路径重复或解包超过限制")
                 names.add(key)
-                primary = name.endswith(".olean")
-                (modules if primary else companions).add(stem)
-                digest = hashlib.sha256() if expected is not None and primary else None
+                digest = hashlib.sha256() if expected is not None else None
                 length = size
                 # Never use an archive path to write into the staging area.
                 files[rel] = stage / f"file-{len(files)}"
@@ -92,8 +97,8 @@ def unpack(shards, stage, module_count, expected=None):
                     raise CacheError("模块路径、字节数或 SHA-256 与清单不符")
         if len(files) == before:
             raise CacheError("不允许空分片")
-    if len(modules) != module_count or not companions <= modules:
-        raise CacheError("分片模块数不符或缺少对应的 .olean")
+    if len(files) != module_count:
+        raise CacheError("分片模块数不符")
     return files
 
 
@@ -117,27 +122,51 @@ def directory(path, *, create=False):
     return path
 
 
-def _target(root, rel):
-    parent = root
-    for component in rel.parts[:-1]:
-        parent = directory(parent / component, create=True)
-    return parent / rel.name
+def _preflight(root, files):
+    """Inspect the whole batch before creating directories or linking backups."""
+    missing = {}
+    siblings = {}
+    for rel in files:
+        parent = root
+        for component in (LEAN / rel).parts[:-1]:
+            parent /= component
+            if parent not in missing and not exists(parent, directory=True):
+                missing[parent] = None
+        if parent in missing:
+            continue
+        exists(parent / rel.name)
+        if parent not in siblings:
+            # Name-only lookup also detects dangling links without following them.
+            siblings[parent] = {_key(name) for name in os.listdir(parent)}
+        stem = _key(rel.stem)
+        if any(stem + suffix in siblings[parent] for suffix in COMPANIONS):
+            raise CacheError(f"目标模块 {rel.as_posix()} 已有配套产物，整批未安装。请使用干净工程或本地重建")
+    return missing
 
 
 def install(root, files, stage):
     # Cooperating pulls share this lock. A replacement is atomic per file.
     # Keep the previous inodes until the entire slice has been installed.
+    if os.name == "nt":
+        # Windows creates a persistent lock file. Reject conflicts before even
+        # creating that file and repeat under the lock to serialize two pulls.
+        _preflight(root, files)
     with lock_directory(root):
+        missing = _preflight(root, files)
+        created = []
         updates = []
-        for rel, source in files.items():
-            dst = _target(root, LEAN / rel)
-            old = None
-            if exists(dst):
-                old = stage / f"old-{len(updates)}"
-                os.link(dst, old)
-            updates.append((source, dst, old))
         done = []
         try:
+            for folder in missing:
+                folder.mkdir(mode=0o700)
+                created.append(folder)
+            for rel, source in files.items():
+                dst = root / LEAN / rel
+                old = None
+                if exists(dst):
+                    old = stage / f"old-{len(updates)}"
+                    os.link(dst, old)
+                updates.append((source, dst, old))
             for entry in updates:
                 source, dst, old = entry
                 os.replace(source, dst)
@@ -148,4 +177,7 @@ def install(root, files, stage):
                     dst.unlink()
                 else:
                     os.replace(old, dst)
+            for folder in reversed(created):
+                with contextlib.suppress(OSError):
+                    folder.rmdir()
             raise

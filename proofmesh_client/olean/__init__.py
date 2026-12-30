@@ -22,6 +22,7 @@ SLICES = ("base", "frozen-ancestors", "allowlist")
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SHA = re.compile(r"[0-9a-f]{64}")
 MANIFEST = "olean-manifest.v1.json"
+LAYOUT = "single-olean-v1"
 
 
 def add_commands(parser):
@@ -117,10 +118,12 @@ def _fingerprints(root, selected, force=False):
         print(message, file=sys.stderr)
 
 
-def _manifest(path, selected, assets):
-    """When a v1 manifest is also registered, bind each staged module to it."""
+def _manifest(path, selected, assets, *, download_only):
+    """Require the trusted exporter's single-file layout before updating Lake."""
     if not any(a["asset_name"] == MANIFEST for a in assets):
-        return None
+        if download_only:
+            return None
+        raise CacheError("缺少 v1 模块清单，不能安装。请重新导出，或用 --force-toolchain 仅下载")
     with path.open(encoding="utf-8") as source:
         doc = json.load(source)
     if (not isinstance(doc, dict) or doc["schema_version"] != 1 or doc["lean_toolchain"] != selected["toolchain"]
@@ -128,6 +131,8 @@ def _manifest(path, selected, assets):
             or any(doc[k] != selected[k] for k in ("merge_version", "lake_manifest_sha256",
                                                     "env_fingerprint_sha256", "slice", "module_count"))):
         raise CacheError("清单版本或环境与快照不符")
+    if doc.get("artifact_layout") != LAYOUT and not (download_only and "artifact_layout" not in doc):
+        raise CacheError("需要 single-olean-v1 单文件模块清单，不能安装。请重新导出或在完整工程中构建")
 
     def shards(items):
         return sorted((a["asset_name"], a["size_bytes"], a["sha256"]) for a in items)
@@ -181,7 +186,7 @@ def _pull(args, token, mode, selected):
         saved = archive.directory(stage / "assets", create=True)
         assets = _download_assets(opener, saved, grant_url, token, selected)
         shards = [saved / item["asset_name"] for item in assets if item["asset_name"] != MANIFEST]
-        expected = _manifest(saved / MANIFEST, selected, assets)
+        expected = _manifest(saved / MANIFEST, selected, assets, download_only=args.force_toolchain)
         files = archive.unpack(shards, stage, selected["module_count"], expected)
         if args.force_toolchain:
             target = root / (stage.name + "-download")
