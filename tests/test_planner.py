@@ -168,6 +168,31 @@ def test_doctor_keeps_health_diagnostics_on_feedback_error(fake_host, monkeypatc
         assert "pmt_error_secret" not in captured.out + captured.err
 
 
+def test_doctor_redacts_host_credential_families_and_bearer(fake_host, monkeypatch, capsys):
+    # ProofMesh pm-domain/src/account/tokens.rs plus opaque Authorization headers.
+    prefixes = ("pmi_", "pm_device_", "pm_dev_", "pm_setup_", "pm_recovery_",
+                "pm_web_", "pm_agent_", "pm_inst_", "pmt_", "pmx_", "pm_",
+                "ghp_", "github_pat_")
+    placeholder = "X" * 43
+    monkeypatch.setenv("TEST_TOKEN", fake_host.token)
+    fake_host.get_results.update({
+        "/api/runtime": (200, {"service": "ProofMesh", "capabilities": ["planner_flow"]}),
+        "/api/me/planner/status": (200, {}),
+    })
+    with fake_host as host:
+        for text in [prefix + placeholder for prefix in prefixes] + [
+            "bEaReR\t" + placeholder + ".abc~+/==", "pm_\u200bweb_" + placeholder,
+        ]:
+            host.get_results["/api/me/feedback"] = (200, {"tickets": [
+                {"status": "resolved", "admin_reply": "已处理 " + text + " 请重试 pm_host"},
+            ]})
+            assert cli.main(["doctor", "--url", host.origin, "--proxy", "direct",
+                             "--token-env", "TEST_TOKEN"]) == 0
+            captured = capsys.readouterr()
+            assert "已处理 [已隐藏] 请重试 pm_host" in captured.out
+            assert placeholder not in captured.out + captured.err
+
+
 @pytest.mark.parametrize(
     ("capabilities", "member_id"),
     [(["planner"], "m1"), (["planner_flow"], None)],

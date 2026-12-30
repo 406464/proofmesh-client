@@ -12,7 +12,14 @@ FEEDBACK_TAB = "/account?tab=feedback"
 COOLDOWN_ERROR = "PLANNER_APPLY_COOLDOWN"
 AUDIT_STATES = ("none", "provisional", "approved", "revoked")
 TICKET_STATES = ("pending", "approved", "rejected", "resolved")
-TOKEN_PATTERN = re.compile(r"(?:pmt_|pm_device_|pm_setup_|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+", re.I)
+# Keep the Host's credential families in sync with pm-domain/account/tokens.rs.
+# Only mask long generic pm_ values so ordinary names such as pm_host stay readable.
+TOKEN_PATTERN = re.compile(
+    r"bearer\s+[A-Za-z0-9._~+/=-]+"
+    r"|(?:pm[txi]_|pm_(?:device|dev|setup|recovery|web|agent|inst)_|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+"
+    r"|pm_[A-Za-z0-9_-]{24,}",
+    re.I,
+)
 
 
 def _cooldown_message(url, value):
