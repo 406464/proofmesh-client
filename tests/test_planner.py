@@ -168,6 +168,61 @@ def test_doctor_keeps_health_diagnostics_on_feedback_error(fake_host, monkeypatc
         assert "pmt_error_secret" not in captured.out + captured.err
 
 
+def test_doctor_redacts_host_credential_families_and_bearer(fake_host, monkeypatch, capsys):
+    # ProofMesh pm-domain/src/account/tokens.rs plus opaque Authorization headers.
+    prefixes = ("pmi_", "pm_device_", "pm_dev_", "pm_setup_", "pm_recovery_",
+                "pm_web_", "pm_agent_", "pm_inst_", "pmt_", "pmx_", "pm_",
+                "ghp_", "github_pat_")
+    placeholder = "X" * 43
+    monkeypatch.setenv("TEST_TOKEN", fake_host.token)
+    fake_host.get_results.update({
+        "/api/runtime": (200, {"service": "ProofMesh", "capabilities": ["planner_flow"]}),
+        "/api/me/planner/status": (200, {}),
+    })
+    with fake_host as host:
+        for text in [prefix + placeholder for prefix in prefixes] + [
+            "bEaReR\t" + placeholder + ".abc~+/==", "pm_\u200bweb_" + placeholder,
+            '{"Authorization":"Basic ' + placeholder + '+/=="}',
+            '{"Authorization": "Token ' + placeholder + '"}',
+        ]:
+            host.get_results["/api/me/feedback"] = (200, {"tickets": [
+                {"status": "resolved", "admin_reply": "已处理 " + text + " 请重试 pm_host"},
+            ]})
+            assert cli.main(["doctor", "--url", host.origin, "--proxy", "direct",
+                             "--token-env", "TEST_TOKEN"]) == 0
+            captured = capsys.readouterr()
+            expected = "{[已隐藏]}" if text.startswith("{") else "[已隐藏]"
+            assert f"已处理 {expected} 请重试 pm_host" in captured.out
+            assert placeholder not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("snippet", [
+    'Bearer "OPAQUE"',
+    "Authorization: token OPAQUE",
+    'Authorization: Basic OPAQUE+/==',
+    '{"Authorization":"Basic OPAQUE+/=="}',
+    '{"Authorization": "Token OPAQUE"}',
+    "{'AUTHORIZATION' : 'basic OPAQUE=='}",
+    'authorization: "Token OPAQUE"',
+    '{"authorization": "Bearer OPAQUE"}',
+    r'{"Authorization": "Basic\tOPAQUE"}',
+    r'{"Authorization": "Basic abc\/OPAQUE=="}',
+    '{"Authorization": "Token abc:OPAQUE"}',
+    '{"access_token": "OPAQUE"}',
+    'PROOFMESH_TOKEN=OPAQUE',
+    "token=Bearer OPAQUE",
+    "token='Bearer OPAQUE'",
+    "token=OPAQUE&next=ok",
+])
+def test_feedback_masks_tokens_in_pasted_configuration(snippet):
+    from proofmesh_client.planner import _reply_summary
+
+    summary = _reply_summary(f"已处理 {snippet} 请重试", "unrelated")
+    assert "OPAQUE" not in summary
+    assert summary.startswith("已处理 ") and summary.endswith(" 请重试")
+    assert "[已隐藏]" in summary
+
+
 @pytest.mark.parametrize(
     ("capabilities", "member_id"),
     [(["planner"], "m1"), (["planner_flow"], None)],
