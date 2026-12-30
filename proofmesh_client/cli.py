@@ -9,7 +9,7 @@ from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from . import __version__, device_login, network, olean, stdio
+from . import __version__, device_login, network, stdio
 from .validation import validate_host_url
 
 
@@ -71,6 +71,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "mcp":
         return stdio.main(argv[1:])
+    from . import olean
+
     parser = argparse.ArgumentParser(prog="proofmesh-client", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
