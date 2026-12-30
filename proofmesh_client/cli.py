@@ -71,6 +71,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "mcp":
         return stdio.main(argv[1:])
+    from . import olean
+
     parser = argparse.ArgumentParser(prog="proofmesh-client", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -78,6 +80,7 @@ def main(argv=None):
     device_login.add_login(commands)
     check = commands.add_parser("doctor", help="check Python and optionally the Host")
     api = commands.add_parser("api", help="send a JSON GET or POST to the Host")
+    olean.add_commands(commands.add_parser("olean", help="查看或拉取 Lake 编译缓存", allow_abbrev=False))
     for command in (check, api):
         command.add_argument("--url", required=command is api)
         command.add_argument("--proxy", default=None,
@@ -89,6 +92,8 @@ def main(argv=None):
     try:
         if args.command == "login":
             return device_login.login(args) or 0
+        if args.command == "olean":
+            return olean.run(args)
         if args.url is not None:
             validate_host_url(args.url, secure_for=args.command)
             args.url = args.url.rstrip("/")

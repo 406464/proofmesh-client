@@ -96,7 +96,7 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 
 ## CLI
 
-`python -I client.pyz` 与已安装的 `proofmesh-client` 共用四条子命令：
+`python -I client.pyz` 与已安装的 `proofmesh-client` 共用以下子命令。
 
 ```sh
 python -I client.pyz --version
@@ -110,9 +110,26 @@ python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/
 - `login`：通过 `--role prover|planner|draft_verifier` 执行单/多角色登录，或通过 `--install ...` 执行完整安装流程（不支持 `--role trusted_verifier` 或已退役的 `--direct`）。
 - `doctor`：未传 `--url` 时仅检查 Python 3.11+；传入 `--url` 时执行 DNS 与代理/直连双路诊断，并校验 `/api/health`、`/api/runtime`（验证节点凭据还会校验 `/v1/enroll` / `/v1/draft/enroll` 的隔离与 L1 就绪状态）。
 - `api`：默认 `GET`，传入 `--data JSON` 时 `POST`；路径须以单个 `/` 开头。
+- `olean` 用于[列出及下载已授权的 Lean 编译缓存](#lean-编译缓存)。
 - `mcp`：也可直接运行 `proofmesh-mcp-stdio`。`--url` 接受站点根地址或完整 `/mcp` 路径；通过 `--token-file`、`--token-env`（默认 `PROOFMESH_TOKEN`）或 `--token` 提供凭据；`--proxy` 或 `PROOFMESH_PROXY` 控制代理；`--max-calls` / `--max-minutes`（或 `PROOFMESH_MAX_CALLS` / `PROOFMESH_MAX_MINUTES`）限制本地预算并放行已验证提交与必要交接；`--auto-release`（或 `PROOFMESH_AUTO_RELEASE=1`）在退出时尝试保存并释放持有的节点租约（待确认提交除外）。
 
 `mcp` 配好凭据并选定网络路径后，每隔 60–90 秒检查一次连接。最近 60 秒内已有成功请求时跳过本轮，否则向同一 Host 发送带 `id` 的 MCP `ping`。支持此协议的 Host 只刷新内存中的在线状态。保活不续租、不占用工具调用预算，也不会向 Agent 输出响应。遇到限流或网络故障时退避，认证被拒或标准输入关闭时停止。
+
+## Lean 编译缓存
+
+使用已启用 `/api/olean-cache/snapshots` 的可信 Host，指定同一站点登录保存的角色凭据文件。以下为示例，替换任务编号和已有 Lake 工程目录。可用 `--url` 覆盖 `PROOFMESH_URL`，代理和凭据选项与 `api` 相同。
+
+```sh
+python -I client.pyz olean list --task T --token-file "$HOME/.config/proofmesh/token"
+python -I client.pyz olean pull --task T --slice frozen-ancestors --into ./LakeProject --token-file "$HOME/.config/proofmesh/token"
+```
+
+- `list` 可省略筛选条件，或按 `--task`、`--project` 筛选。每行包含快照编号、合并版本、工具链、模块数、下载字节数和切片类型。
+- `pull` 在指定任务内按 `--snapshot` 或 `--slice base|frozen-ancestors|allowlist` 选择，默认取匹配项中合并版本最高的一份。同版本有多份时须指定快照编号。省略 `--task` 时只允许用 `--slice base` 或 `--snapshot` 选择公共基座。
+- 客户端先比对项目的 `lean-toolchain` 版本和 `lake-manifest.json` 原始字节 SHA-256，再请求下载票据。成员凭据只发给 Host。GitHub 下载逐分片检查大小和 SHA-256。安装必须有可信导出端登记的 `olean-manifest.v1.json`，顶层 `artifact_layout` 为 `single-olean-v1`。客户端逐模块核对路径、字节数和摘要。
+- v1 只安装传统单文件 `.olean` 模块。Lean 新式 `module` 需要配套文件，请在完整工程中构建。若本批任一目标已存在同模块的 `.olean.server`、`.olean.private`、`.ir` 或 `.ir.sig` 等配套文件，客户端会在替换前拒绝整批安装，保留原工作区。请改用干净的同版本工程，避免混用产物。旧快照迁移见[兼容说明](docs/COMPATIBILITY.md)。
+- 私有下载链接过期时，客户端向 Host 重新申请同一快照的授权，核对快照及全部资产的编号、文件名、大小和摘要。每个资产最多续签重试一次，当前命令内已校验的分片无需重下。续签占用 Host 授权额度。授权被拒、清单变化、限流或重试失败时会停止并清理暂存文件，遇到限流请等待提示的时间。
+- 使用可信、独占的本地工作区，停止并行构建。默认写入当前目录下的 `.lake/build/lib/lean/`，验证完整份切片后按文件原子替换。已有同名文件的回退副本需要硬链接支持。使用 `--force-toolchain` 时只下载、校验并保留 `.pm-olean-*-download/`，即使版本匹配也不会安装。请将受控分片保存在私有目录，勿提交到仓库。
 
 ## 连接失败排查
 
