@@ -9,7 +9,7 @@ from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from . import __version__, device_login, network, stdio
+from . import __version__, device_login, network, planner, stdio
 from .validation import validate_host_url
 
 
@@ -62,6 +62,9 @@ def doctor(url, token, proxy=None):
             print(f"verifier enroll OK (ready={enroll.get('ready')})")
         elif "draft_verifier" in roles:
             print("verifier enroll: skipped (非验证器主令牌，默认 draft_verifier 不影响 MCP 使用)")
+        if (token and health.get("member_id") and primary_role not in device_login.VERIFIER_DEVICES
+                and planner.available(runtime)):
+            planner.show_status(url, token, device_login.request)
 
 
 def main(argv=None):

@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from . import __version__, device_auth, network, stdio, verifier_enrollment, verifier_installer
+from . import __version__, device_auth, network, planner, stdio, verifier_enrollment, verifier_installer
 from .device_auth import (
     CredentialMismatchError,
     _error_detail,
@@ -44,7 +44,7 @@ MENU = """你想怎样参与？（可多选）
 
   1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
   2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
-  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
+  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。支持先通后审的站点可自助开通
   4  Verifier    用 Docker 运行统一验证节点（草稿 / 授权后可接正式 L1），需 Docker Compose v2
 
 输入编号，空格分隔。输入 all 全选，回车退出。"""
@@ -196,6 +196,8 @@ args：{json.dumps(argv, ensure_ascii=False)}
 配置后请通过 MCP 执行 initialize 和 tools/list，汇报连接结果和可用工具。
 如需重启或授权，请说明具体操作。暂时不要领取任务。
 ---------------- 复制结束 ----------------""")
+    if role == "planner":
+        print(planner.startup_prompt(url, name))
 
 
 def finish_install(url, paths, modes, proxy=None, auto_upgrade=None):
