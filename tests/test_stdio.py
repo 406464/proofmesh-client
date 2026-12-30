@@ -224,6 +224,63 @@ def test_report_failure_auto_release(fake_host, options, receipt, expected):
     assert [(r["node_id"], r["lease_epoch"], r["release"]) for r in releases] == [("n1", 3, True)] * expected
 
 
+def test_manage_lease_release_does_not_repeat_on_exit(fake_host):
+    fake_host.tool_results["manage_lease"] = {
+        "node_id": "n1", "lease_epoch": 3, "version": 1, "status": "OPEN",
+        "released": True, "replayed": False,
+    }
+    assert not _submit_and_close(fake_host, "manage_lease", action="release")
+
+
+@pytest.mark.parametrize("claim_seen", [False, True])
+def test_manage_lease_release_retires_pruned_epoch_on_late_split(claim_seen):
+    tracker = LeaseTracker()
+    split = {"node_id": "parent", "lease_epoch": 1, "agent_id": "a1"}
+    child = {"node_id": "child", "lease_epoch": 3, "status": "LEASED"}
+    reply = ok_json({"status": "DECOMPOSED", "kept_claim": child})
+    if claim_seen:
+        tracker.observe("decompose_node", split, reply)
+        assert tracker.claims
+    args = {"action": "release", "node_id": "child", "lease_epoch": 3, "agent_id": "a1"}
+    tracker.observe("manage_lease", args, ok_json(dict(child, released=True, status="PRUNED")))
+    tracker.observe("decompose_node", split, reply)
+    assert not tracker.claims
+    newer = dict(child, lease_epoch=4)
+    tracker.observe("decompose_node", split, ok_json({"status": "DECOMPOSED", "kept_claim": newer}))
+    assert tracker.claims[("a1", "child")]["lease_epoch"] == 4
+
+
+def test_manage_lease_release_requires_confirmation_for_current_lease():
+    tracker = LeaseTracker()
+    claim = {"node_id": "n1", "lease_epoch": 1, "agent_id": "a1"}
+    key = ("a1", "n1")
+    tracker.observe("claim_node", claim, ok_json(claim))
+    tracker.observe("submit_proof", dict(claim, mode="draft", submission_id="d", proof_body="by trivial"),
+                    ok_json({"pending": True, "job_id": "pending-draft"}))
+    args = {"action": "release", "node_id": "n1"}
+    receipt = {"node_id": "n1", "lease_epoch": 1, "released": True}
+    for invalid in (None, {}, {"released": True}, dict(receipt, ok=False), dict(receipt, released=False),
+                    dict(receipt, node_id="n2"), dict(receipt, agent_id="a2"), dict(receipt, lease_epoch=2),
+                    dict(receipt, lease_epoch=True), dict(receipt, lease_epoch=1.0)):
+        tracker.observe("manage_lease", args, ok_json(invalid))
+        assert tracker.claims[key] == claim
+    refused = ok_json(receipt)
+    refused["result"]["isError"] = True
+    tracker.observe("manage_lease", args, refused)
+    for changed in ({"lease_epoch": 2}, {"agent_id": "a2"}, {"action": "status"}, {"action": "renew"}):
+        tracker.observe("manage_lease", dict(args, **changed), ok_json(receipt))
+    assert tracker.claims[key] == claim
+    assert not tracker.released_epochs
+    assert "pending-draft" in tracker.pending
+    tracker.observe("manage_lease", args, ok_json(receipt))
+    assert key not in tracker.claims
+    assert "pending-draft" not in tracker.pending
+    renewed = dict(claim, lease_epoch=2)
+    tracker.observe("claim_node", renewed, ok_json(renewed))
+    tracker.observe("manage_lease", args, ok_json(receipt))
+    assert tracker.claims[key] == renewed
+
+
 def test_proxy_does_not_auto_release_a_pending_submission(fake_host):
     fake_host.tool_results["submit_proof"] = {"pending": True, "job_id": "test-job"}
     assert not _submit_and_close(fake_host, "submit_proof", submission_id="s1", proof_body="by trivial")

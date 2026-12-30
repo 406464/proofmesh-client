@@ -140,6 +140,7 @@ class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
+        self.released_epochs = set()
         self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), PendingJobs(), False
 
     def resolve_key(self, args):
@@ -206,6 +207,27 @@ class LeaseTracker:
                     return data.get("ok") is False or isinstance(result, dict) and result.get("ok") is False
         key = self.resolve_key(args)
         current = self.claims.get(key)
+        if name == "manage_lease" and args.get("action") == "release":
+            # Even if the request omitted the epoch, the Host must confirm it.
+            # A delayed kept_claim must not revive a released or pruned child.
+            receipt = tool_data(response)
+            if (not isinstance(receipt, dict) or receipt.get("ok") is False
+                    or receipt.get("released") is not True
+                    or not isinstance(key[1], str) or receipt.get("node_id") != key[1]
+                    or receipt.get("agent_id", key[0]) != key[0]):
+                return
+            epoch = receipt.get("lease_epoch")
+            requested = args.get("lease_epoch", epoch)
+            if type(epoch) is not int or epoch <= 0 or type(requested) is not int or requested != epoch:
+                return
+            if current and current["lease_epoch"] != epoch:
+                return
+            if not current and any(k[1] == key[1] for k in self.claims):
+                return
+            self.released_epochs.add((key[1], epoch))
+            if current:
+                self.forget(key)
+            return True
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
             if name == "report_failure":
                 receipt = tool_data(response)
@@ -221,6 +243,8 @@ class LeaseTracker:
                 self.forget(key)
         if claim := claim_window(name, args, response, data=data):
             key = lease_key(claim)
+            if (claim["node_id"], claim["lease_epoch"]) in self.released_epochs:
+                return True
             if self.claims.get(key) != claim:
                 self.forget(key)
             self.claims[key] = claim
