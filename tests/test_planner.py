@@ -182,6 +182,8 @@ def test_doctor_redacts_host_credential_families_and_bearer(fake_host, monkeypat
     with fake_host as host:
         for text in [prefix + placeholder for prefix in prefixes] + [
             "bEaReR\t" + placeholder + ".abc~+/==", "pm_\u200bweb_" + placeholder,
+            '{"Authorization":"Basic ' + placeholder + '+/=="}',
+            '{"Authorization": "Token ' + placeholder + '"}',
         ]:
             host.get_results["/api/me/feedback"] = (200, {"tickets": [
                 {"status": "resolved", "admin_reply": "已处理 " + text + " 请重试 pm_host"},
@@ -189,7 +191,8 @@ def test_doctor_redacts_host_credential_families_and_bearer(fake_host, monkeypat
             assert cli.main(["doctor", "--url", host.origin, "--proxy", "direct",
                              "--token-env", "TEST_TOKEN"]) == 0
             captured = capsys.readouterr()
-            assert "已处理 [已隐藏] 请重试 pm_host" in captured.out
+            expected = "{[已隐藏]}" if text.startswith("{") else "[已隐藏]"
+            assert f"已处理 {expected} 请重试 pm_host" in captured.out
             assert placeholder not in captured.out + captured.err
 
 
@@ -197,6 +200,14 @@ def test_doctor_redacts_host_credential_families_and_bearer(fake_host, monkeypat
     'Bearer "OPAQUE"',
     "Authorization: token OPAQUE",
     'Authorization: Basic OPAQUE+/==',
+    '{"Authorization":"Basic OPAQUE+/=="}',
+    '{"Authorization": "Token OPAQUE"}',
+    "{'AUTHORIZATION' : 'basic OPAQUE=='}",
+    'authorization: "Token OPAQUE"',
+    '{"authorization": "Bearer OPAQUE"}',
+    r'{"Authorization": "Basic\tOPAQUE"}',
+    r'{"Authorization": "Basic abc\/OPAQUE=="}',
+    '{"Authorization": "Token abc:OPAQUE"}',
     '{"access_token": "OPAQUE"}',
     'PROOFMESH_TOKEN=OPAQUE',
     "token=Bearer OPAQUE",
