@@ -127,7 +127,8 @@ def claim_window(name, arguments, response, *, data=None):
     if name == "decompose_node" and isinstance(data, dict):
         nested = data.get("decomposition")
         data = (nested if isinstance(nested, dict) else data).get("kept_claim")
-    if not isinstance(data, dict) or data.get("dispatched") is False:
+    if (not isinstance(data, dict) or data.get("dispatched") is False
+            or data.get("status") in ("STAGED", "PRUNED")):
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
     agent_id = (arguments.get("agent_id") if isinstance(arguments, dict) else None) or data.get("claimed_by")
@@ -141,6 +142,7 @@ class LeaseTracker:
 
     def __init__(self):
         self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), PendingJobs(), False
+        self.retired_epochs = set()
 
     def resolve_key(self, args):
         key = lease_key(args)
@@ -171,6 +173,20 @@ class LeaseTracker:
         for job in self.pending.drafts.pop(key, ()):
             self.pending.discard(job)
 
+    def forget_retired(self, rows):
+        # A failed job alone does not prove a rollback. Trust explicit rows
+        # even before a delayed split receipt arrives with its old kept_claim.
+        # Expiry or force-release projects STAGED before pruning. The summary
+        # may still expose the former claimed_by, so trust status + epoch.
+        archived = {(row["node_id"], row["lease_epoch"]) for row in rows
+                    if isinstance(row, dict) and row.get("status") in ("PRUNED", "STAGED")
+                    and isinstance(row.get("node_id"), str) and type(row.get("lease_epoch")) is int
+                    and row["lease_epoch"] > 0}
+        self.retired_epochs.update(archived)
+        for key, claim in list(self.claims.items()):
+            if (claim["node_id"], claim["lease_epoch"]) in archived:
+                self.forget(key)
+
     def observe(self, name, args, response):
         if not isinstance(args, dict):
             return
@@ -182,6 +198,24 @@ class LeaseTracker:
                 if "retired" in err_text or f"not configured for {receipt_operation(name, args)}" in err_text:
                     self.draft_retired = True
             return rejected or isinstance(response, dict) and "error" in response
+        if name == "inspect_task" and args.get("view") == "summary":
+            page = tool_data(response)
+            if isinstance(page, dict) and page.get("ok") is not False:
+                rows = [page["node"]] if "node" in page else page.get("nodes")
+                if isinstance(rows, list):
+                    self.forget_retired(rows)
+            return True
+        if (name in ("save_checkpoint", "report_failure")
+                or (name == "manage_lease" and args.get("action") == "status")):
+            receipt = tool_data(response)
+            if isinstance(receipt, dict) and receipt.get("status") in ("PRUNED", "STAGED"):
+                if receipt.get("ok") is False or receipt.get("node_id") != args.get("node_id"):
+                    return
+                if name != "manage_lease" and (receipt.get("released") is not True
+                        or (args.get("lease_epoch") is not None and args["lease_epoch"] != receipt.get("lease_epoch"))):
+                    return
+                self.forget_retired([receipt])
+                return True
         data = None
         digest = None
         if name in (*SUBMISSIONS, "get_verification_job"):
@@ -208,7 +242,6 @@ class LeaseTracker:
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
             if name == "report_failure":
-                receipt = tool_data(response)
                 if not isinstance(receipt, dict) or any(receipt.get(k, v) != v for k, v in current.items()):
                     return
                 if receipt.get("released", args.get("release") is not False) is not True:
@@ -220,6 +253,8 @@ class LeaseTracker:
                     self.receipts.add(digest or digest_args(args))
                 self.forget(key)
         if claim := claim_window(name, args, response, data=data):
+            if (claim["node_id"], claim["lease_epoch"]) in self.retired_epochs:
+                return True
             key = lease_key(claim)
             if self.claims.get(key) != claim:
                 self.forget(key)
