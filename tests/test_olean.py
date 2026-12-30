@@ -1,0 +1,348 @@
+"""Exercise the member CLI with a fake Host and a separate credential-free CDN."""
+
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+import tarfile
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from proofmesh_client import cli, network, olean, stdio
+from proofmesh_client.olean import archive
+
+
+HOST = "https://host.invalid"
+CDN = "https://objects.githubusercontent.com/file?sig=private-ticket"
+PUBLIC = "https://github.com/ProofMesh-org/pmev-packs-pilot/releases/download/v1/test.olean.tar.gz"
+REDIRECT = "https://release-assets.githubusercontent.com/file?sig=temporary-secret"
+COMPILER = "leanprover/lean4:v4.36.0"
+MODULE = "Lesson/A.olean"
+TOKEN = "pmt_example_only"
+
+
+def shard(*entries):
+    buf = BytesIO()
+    with tarfile.open(mode="w:gz", fileobj=buf, format=tarfile.GNU_FORMAT) as output:
+        for name, content in entries:
+            info = tarfile.TarInfo(name)
+            if isinstance(content, bytes):
+                info.size = len(content)
+                output.addfile(info, BytesIO(content))
+            else:
+                info.type = content.encode("ascii")
+                info.linkname = "other"
+                output.addfile(info)
+    return buf.getvalue()
+
+
+def response(data):
+    reply = BytesIO(data)
+    reply.status = 200
+    return reply
+
+
+class Cache:
+    def __init__(self, root):
+        self.root = root
+        self.lean = root / archive.LEAN
+        (root / "lean-toolchain").write_bytes(COMPILER.encode() + b"\n")
+        (root / "lake-manifest.json").write_bytes(b"{}")
+        self.snapshot = {
+            "snapshot_id": "demo-1", "task_id": "T", "project_id": "p", "scope_kind": "task",
+            "merge_version": 5, "toolchain": COMPILER, "slice": "allowlist",
+            "lake_manifest_sha256": sha256(b"{}").hexdigest(), "env_fingerprint_sha256": "1" * 64,
+            "module_count": 1, "visibility": "private", "access_policy": "planners_only",
+        }
+        self.rows = [self.snapshot]
+        self.changes = {}
+        self.calls = []
+        self.errors = {}
+        self.files(shard((MODULE, b"new")))
+
+    def files(self, *blobs):
+        self.assets = [
+            {"asset_id": i, "asset_name": f"part-{i}.olean.tar.gz", "size_bytes": len(data),
+             "sha256": sha256(data).hexdigest(), "url": CDN + str(i)}
+            for i, data in enumerate(blobs, 1)
+        ]
+        self.blobs = {a["url"]: data for a, data in zip(self.assets, blobs)}
+        self.snapshot["total_bytes"] = sum(map(len, blobs))
+
+    def request(self, opener, req, timeout):
+        url = req.full_url
+        self.calls.append(url)
+        assert any(isinstance(handler, stdio.NoRedirect) for handler in opener.handlers)
+        if url.startswith(HOST + "/"):
+            assert req.get_header("Authorization") == "Bearer " + TOKEN
+        else:
+            assert all(key.lower() != "authorization" for key, _ in req.header_items())
+            assert TOKEN not in url
+        if url in self.errors:
+            status, headers = self.errors[url]
+            raise HTTPError(url, status, "secret-message", headers, BytesIO(b"secret-body"))
+        if req.get_method() == "POST":
+            assert url == HOST + olean.API + "/" + self.snapshot["snapshot_id"] + "/grant"
+            assert json.loads(req.data) == {}
+            return response(json.dumps(dict(self.snapshot, assets=self.assets, **self.changes)).encode())
+        if url.startswith(HOST + olean.API):
+            return response(json.dumps({"snapshots": self.rows}).encode())
+        return response(self.blobs[url])
+
+    def pull(self, *options, task=True):
+        return cli.main(["olean", "pull", "--into", str(self.root), *(["--task", "T"] if task else []), *options])
+
+
+@pytest.fixture
+def cache(monkeypatch, tmp_path):
+    cache = Cache(tmp_path)
+    monkeypatch.setenv("PROOFMESH_URL", HOST)
+    monkeypatch.setenv("PROOFMESH_PROXY", "direct")
+    monkeypatch.setenv("PROOFMESH_TOKEN", TOKEN)
+    monkeypatch.setattr(network, "open_request", cache.request)
+    yield cache
+    assert all(p.name.endswith("-download") for p in tmp_path.glob(".pm-olean-*"))
+
+
+def test_list_uses_credentials_filters_and_table(cache, capsys, tmp_path, monkeypatch):
+    token = tmp_path / "member.token"
+    token.write_text(TOKEN, encoding="ascii")
+    token.chmod(0o600)
+    monkeypatch.delenv("PROOFMESH_TOKEN")
+    cache.snapshot["task_id"] = "a&b ?"
+    assert cli.main(["olean", "list", "--task", "a&b ?", "--project", "p", "--token-file", str(token)]) == 0
+    assert len(cache.calls) == 1
+    assert parse_qs(urlsplit(cache.calls[0]).query) == {"task_id": ["a&b ?"], "project_id": ["p"]}
+    text = capsys.readouterr().out
+    assert f"demo-1\t5\t{COMPILER}\t1\t{cache.snapshot['total_bytes']}\tallowlist" in text
+    assert TOKEN not in text
+
+
+def test_host_does_not_redirect(fake_host, monkeypatch, capsys):
+    monkeypatch.setenv("PROOFMESH_TOKEN", TOKEN)
+    with fake_host as host:
+        host.get_results[olean.API] = (302, {}, "application/json", {"Location": host.origin + "/api/health"})
+        assert cli.main(["olean", "list", "--url", host.origin, "--proxy", "direct"]) == 1
+        assert [r[1] for r in host.requests] == [olean.API]
+    assert "302" in capsys.readouterr().err
+
+
+def test_restore_multiple_shards_and_gnu_names(cache):
+    mod = ("Demo/" * 24) + "X.olean"
+    cache.snapshot["module_count"] = 2
+    cache.files(shard((MODULE, b"new"), (mod, b"more")), shard(("Lesson/A.ir", b"ir"), (mod + ".server", b"index")))
+    cache.rows.insert(0, dict(cache.snapshot, snapshot_id="older", merge_version=4))
+    target = cache.lean / MODULE
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old")
+    assert cache.pull("--slice", "allowlist") == 0
+    assert target.read_bytes() == b"new"
+    assert (cache.lean / "Lesson/A.ir").read_bytes() == b"ir"
+    assert (cache.lean / (mod + ".server")).read_bytes() == b"index"
+    assert len(cache.calls) == 4
+
+
+def test_public_release_and_redirect_never_receive_member_header(cache, capsys):
+    cache.snapshot.update(slice="base", task_id=None, project_id=None, scope_kind="base", visibility="public")
+    cache.rows.append(dict(cache.snapshot, snapshot_id="private", merge_version=6,
+                           task_id="T", scope_kind="task", visibility="private"))
+    cache.blobs[REDIRECT] = cache.blobs[cache.assets[0]["url"]]
+    cache.assets[0]["url"] = PUBLIC
+    cache.errors[PUBLIC] = (302, {"Location": REDIRECT})
+    assert cache.pull("--slice", "base", task=False) == 0
+    assert cache.calls[-2:] == [PUBLIC, REDIRECT]
+    out, err = capsys.readouterr()
+    assert all(s not in out + err for s in (TOKEN, "temporary-secret", PUBLIC))
+
+
+@pytest.mark.parametrize("bad", [
+    "http://objects.githubusercontent.com/file", "https://objects.githubusercontent.com.invalid/file",
+    "https://other@github.com/a/b/releases/download/v1/test", "https://github.com/other/path",
+    "https://objects.githubusercontent.com:8443/a", "file:///tmp/cache", "https://elsewhere.invalid/a",
+])
+def test_reject_untrusted_initial_and_redirect_targets(cache, bad):
+    url = cache.assets[0]["url"]
+    cache.assets[0]["url"] = bad
+    assert cache.pull() == 1
+    cache.assets[0]["url"] = url
+    cache.errors[url] = (307, {"Location": bad})
+    assert cache.pull() == 1
+    assert bad not in cache.calls
+    assert not cache.lean.exists()
+
+
+@pytest.mark.parametrize(("status", "hint"), [(401, "登录"), (403, "权限"), (429, "37 秒"), (503, "缓存仓")])
+def test_grant_failure_once_without_leaking_details(cache, capsys, status, hint):
+    cache.errors[HOST + olean.API + "/demo-1/grant"] = (status, {"Retry-After": "37"})
+    assert cache.pull() == 1
+    assert len(cache.calls) == 2
+    err = capsys.readouterr().err
+    assert str(status) in err and hint in err
+    assert TOKEN not in err and "secret" not in err
+
+
+@pytest.mark.parametrize("filename", ["lean-toolchain", "lake-manifest.json"])
+def test_fingerprint_before_grant_and_download_only_override(cache, capsys, filename):
+    (cache.root / filename).write_bytes(b"different")
+    assert cache.pull() == 1
+    assert len(cache.calls) == 1
+    err = capsys.readouterr().err
+    assert COMPILER in err and cache.snapshot["lake_manifest_sha256"] in err
+    assert cache.pull("--force-toolchain") == 0
+    assert not (cache.root / ".lake").exists()
+    [folder] = cache.root.glob(".pm-olean-*-download")
+    assert (folder / "part-1.olean.tar.gz").read_bytes() == cache.blobs[cache.assets[0]["url"]]
+
+
+@pytest.mark.parametrize("fault", ["missing", "ambiguous", "unscoped", "drift", "duplicate", "unfiltered"])
+def test_refuse_inconsistent_snapshot_selection(cache, fault):
+    if fault == "missing":
+        cache.rows = []
+    elif fault == "ambiguous":
+        cache.rows.append(dict(cache.snapshot, snapshot_id="duplicate-version"))
+    elif fault == "drift":
+        cache.changes["task_id"] = "wrong"
+    elif fault == "duplicate":
+        cache.rows.append(cache.snapshot)
+    elif fault == "unfiltered":
+        cache.snapshot["task_id"] = "Z"
+    assert cache.pull(task=fault != "unscoped") == 1
+    assert all(url.startswith(HOST) for url in cache.calls)
+
+
+@pytest.mark.parametrize("fault", ["sha256", "truncated", "extra", "name", "asset_id", "module_count", "url"])
+def test_tamper_fails_and_cleans_partial_download(cache, fault, capsys):
+    cache.files(shard((MODULE, b"good")), shard(("Lesson/A.ir", b"ir")))
+    asset = cache.assets[1]
+    url = asset["url"]
+    if fault == "sha256":
+        asset["sha256"] = "a" * 64
+    elif fault == "truncated":
+        cache.blobs[url] = cache.blobs[url][:-1]
+    elif fault == "extra":
+        cache.blobs[url] += b"x"
+    elif fault == "name":
+        asset["asset_name"] = "../a.olean.tar.gz"
+    elif fault == "asset_id":
+        asset["asset_id"] = 1
+    elif fault == "module_count":
+        cache.snapshot["module_count"] = 2
+    else:
+        cache.errors[url] = (403, {})
+    assert cache.pull() == 1
+    assert not cache.lean.exists()
+    assert "private-ticket" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", [
+    "../bad.olean", "/bad.olean", "C:/bad.olean", "a/../bad.olean", r"a\bad.olean",
+    "a/./bad.olean", "x.olean:stream", "a/NUL.olean", "a/COM1.olean", "a/bad.lean",
+    "a/Bad.olean.exe", "a/Other.ir", "a/Audit.olean", "lesson/a.olean", "a/.hidden.olean",
+])
+def test_bad_tar_name_or_orphan_rejects_whole_install(cache, name):
+    cache.files(shard((MODULE, b"new"), (name, b"bad")))
+    assert cache.pull() == 1
+    assert not cache.lean.exists()
+
+
+@pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.FIFOTYPE, tarfile.DIRTYPE])
+def test_special_tar_members_rejected(cache, kind):
+    cache.files(shard((MODULE, kind.decode("ascii"))))
+    assert cache.pull() == 1
+    assert not cache.lean.exists()
+
+
+def test_linked_destination_rejected(cache, tmp_path):
+    outside = tmp_path / "external"
+    outside.mkdir()
+    try:
+        (tmp_path / ".lake").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("creating symlinks requires platform support")
+    assert cache.pull() == 1
+    assert not list(outside.iterdir())
+
+
+def test_install_error_restores_previous_files(cache, monkeypatch):
+    cache.files(shard((MODULE, b"new"), ("Lesson/A.ir", b"ir"), (MODULE + ".server", b"error")))
+    target = cache.lean / MODULE
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old")
+    replace = os.replace
+
+    def fail_last(src, dst):
+        if str(dst).endswith(".server"):
+            raise OSError("simulated")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_last)
+    assert cache.pull() == 1
+    assert target.read_bytes() == b"old"
+    assert not (cache.lean / "Lesson/A.ir").exists()
+
+
+@pytest.mark.parametrize("fault", [None, "module", "digest", "shard", "task", "env"])
+def test_v1_manifest_checked_when_registered(cache, fault):
+    s = cache.snapshot
+    manifest = {k: s[k] for k in ("task_id", "merge_version", "lake_manifest_sha256",
+                                  "env_fingerprint_sha256", "slice", "module_count")}
+    manifest.update(schema_version=1, lean_toolchain=s["toolchain"],
+                    shards=[{k: cache.assets[0][k] for k in ("asset_name", "size_bytes", "sha256")}],
+                    modules=[{"path": MODULE, "size_bytes": 3, "module_name": "Lesson.A",
+                              "olean_sha256": sha256(b"new").hexdigest()}])
+    if fault == "module":
+        manifest["modules"][0]["module_name"] = None
+    elif fault == "digest":
+        manifest["modules"][0]["olean_sha256"] = "e" * 64
+    elif fault == "shard":
+        manifest["shards"][0]["size_bytes"] += 1
+    elif fault == "task":
+        manifest["task_id"] = "unrelated"
+    elif fault == "env":
+        manifest["env_fingerprint_sha256"] = "f" * 64
+    cache.files(cache.blobs[cache.assets[0]["url"]], json.dumps(manifest).encode())
+    cache.assets[1]["asset_name"] = olean.MANIFEST
+    assert cache.pull() == int(fault is not None)
+    assert (cache.lean / MODULE).exists() == (fault is None)
+
+
+def test_project_changed_during_download(cache, monkeypatch):
+    fetch = olean.download
+
+    def change_during_pull(*args):
+        fetch(*args)
+        (cache.root / "lake-manifest.json").write_bytes(b"changed")
+
+    monkeypatch.setattr(olean, "download", change_during_pull)
+    assert cache.pull() == 1
+    assert not cache.lean.exists()
+
+
+def test_redirect_loop_bounded_and_redacted(cache, capsys):
+    url = cache.assets[0]["url"]
+    cache.errors[url] = (302, {"Location": url})
+    assert cache.pull() == 1
+    assert cache.calls.count(url) == 5
+    assert "private-ticket" not in capsys.readouterr().err
+
+
+def test_proxy_failure_redacts_userinfo(cache, capsys):
+    assert cache.pull("--proxy", "socks5://u:example-value@localhost:9999") == 1
+    assert "example-value" not in capsys.readouterr().err
+    assert not cache.calls
+
+
+def test_expansion_limit_before_destination(cache, monkeypatch):
+    monkeypatch.setattr(archive, "MAX_EXPANDED", 512)
+    cache.files(shard((MODULE, b"A" * 1024)))
+    assert cache.snapshot["total_bytes"] < 512
+    assert cache.pull() == 1
+    assert not cache.lean.exists()
+
+
+def test_truncated_gzip_fails_even_if_transport_hash_matches(cache):
+    cache.files(shard((MODULE, b"new"))[:-5])
+    assert cache.pull() == 1
+    assert not cache.lean.exists()

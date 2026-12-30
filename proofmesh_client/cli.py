@@ -9,7 +9,7 @@ from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from . import __version__, device_login, network, stdio
+from . import __version__, device_login, network, olean, stdio
 from .validation import validate_host_url
 
 
@@ -78,6 +78,7 @@ def main(argv=None):
     device_login.add_login(commands)
     check = commands.add_parser("doctor", help="check Python and optionally the Host")
     api = commands.add_parser("api", help="send a JSON GET or POST to the Host")
+    olean.add_commands(commands.add_parser("olean", help="查看或拉取 Lake 编译缓存", allow_abbrev=False))
     for command in (check, api):
         command.add_argument("--url", required=command is api)
         command.add_argument("--proxy", default=None,
@@ -89,6 +90,8 @@ def main(argv=None):
     try:
         if args.command == "login":
             return device_login.login(args) or 0
+        if args.command == "olean":
+            return olean.run(args)
         if args.url is not None:
             validate_host_url(args.url, secure_for=args.command)
             args.url = args.url.rstrip("/")
