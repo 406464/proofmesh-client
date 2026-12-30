@@ -158,7 +158,8 @@ def test_granted_planner_separate_mcp_and_no_private_values(home, fake_host, cap
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "3"]) == 0
     text = capsys.readouterr().out
-    assert text.count("复制开始") == 2
+    assert text.count("---------------- 复制开始 ----------------") == 2
+    assert text.count("Planner 提示词复制开始") == 1
     assert "proofmesh-planner" in text
     assert "pm_device_" not in text and SETUP_TOKEN not in text
     assert {p.name for p in home.rglob("*.token")} == {"prover.token", "planner.token"}
