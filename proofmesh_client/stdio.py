@@ -140,7 +140,7 @@ class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
-        self.released_epochs = set()
+        self.released_epochs = {}
         self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), PendingJobs(), False
 
     def resolve_key(self, args):
@@ -220,12 +220,13 @@ class LeaseTracker:
             requested = args.get("lease_epoch", epoch)
             if type(epoch) is not int or epoch <= 0 or type(requested) is not int or requested != epoch:
                 return
-            if current and current["lease_epoch"] != epoch:
+            if current and current["lease_epoch"] < epoch:
                 return
             if not current and any(k[1] == key[1] for k in self.claims):
                 return
-            self.released_epochs.add((key[1], epoch))
-            if current:
+            # A valid late release retires only that generation and older ones.
+            self.released_epochs[key[1]] = max(epoch, self.released_epochs.get(key[1], 0))
+            if current and current["lease_epoch"] == epoch:
                 self.forget(key)
             return True
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
@@ -243,7 +244,11 @@ class LeaseTracker:
                 self.forget(key)
         if claim := claim_window(name, args, response, data=data):
             key = lease_key(claim)
-            if (claim["node_id"], claim["lease_epoch"]) in self.released_epochs:
+            # A delayed split can arrive before its release receipt. Never
+            # replace a newer claim (or discard its pending draft) on replay.
+            if (claim["lease_epoch"] <= self.released_epochs.get(key[1], -1)
+                    or any(k[1] == key[1] and held["lease_epoch"] > claim["lease_epoch"]
+                           for k, held in self.claims.items())):
                 return True
             if self.claims.get(key) != claim:
                 self.forget(key)

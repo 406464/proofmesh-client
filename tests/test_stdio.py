@@ -250,6 +250,28 @@ def test_manage_lease_release_retires_pruned_epoch_on_late_split(claim_seen):
     assert tracker.claims[("a1", "child")]["lease_epoch"] == 4
 
 
+@pytest.mark.parametrize("released", [False, True])
+def test_late_split_cannot_replace_newer_lease_or_its_draft(released):
+    tracker = LeaseTracker()
+    split = {"node_id": "parent", "agent_id": "a1", "lease_epoch": 2}
+    older = {"node_id": "child", "agent_id": "a1", "lease_epoch": 3}
+    active = dict(older, lease_epoch=4)
+    tracker.observe("claim_node", active, ok_json(active))
+    draft = dict(active, mode="draft", submission_id="d", proof_body="by trivial")
+    tracker.observe("submit_proof", draft, ok_json({"pending": True, "job_id": "new-draft"}))
+    if released:
+        tracker.observe("manage_lease", dict(older, action="release"),
+                        ok_json(dict(older, released=True, status="PRUNED")))
+        assert tracker.released_epochs["child"] == 3
+    replay = ok_json({"status": "DECOMPOSED", "replayed": True, "kept_claim": older})
+    tracker.observe("decompose_node", split, replay)
+    assert tracker.claims[("a1", "child")] == active
+    assert "new-draft" in tracker.pending
+    tracker.observe("manage_lease", dict(active, action="release"), ok_json(dict(active, released=True)))
+    tracker.observe("decompose_node", split, replay)
+    assert not tracker.claims
+
+
 def test_manage_lease_release_requires_confirmation_for_current_lease():
     tracker = LeaseTracker()
     claim = {"node_id": "n1", "lease_epoch": 1, "agent_id": "a1"}
