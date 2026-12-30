@@ -15,7 +15,7 @@ import zlib
 from .. import network, stdio
 from ..validation import validate_host_url
 from . import archive
-from .download import MAX_ASSET, CacheError, check_url, download, host_json
+from .download import MAX_ASSET, CacheError, TicketRejected, check_url, download, host_json
 
 API = "/api/olean-cache/snapshots"
 SLICES = ("base", "frozen-ancestors", "allowlist")
@@ -147,21 +147,40 @@ def _manifest(path, selected, assets):
     return modules
 
 
+def _download_assets(opener, saved, grant_url, token, selected):
+    def issue():
+        assets = _assets(host_json(grant_url, token, grant=True), selected)
+        # Reordering is harmless. Pin the entire inventory, including the
+        # manifest and any assets already verified, while allowing URL rotation.
+        return {(a["asset_id"], a["asset_name"], a["size_bytes"], a["sha256"]): a for a in assets}
+
+    original = current = issue()
+    for key, asset in original.items():
+        dest = saved / asset["asset_name"]
+        try:
+            download(opener, current[key], dest)
+        except TicketRejected:
+            if selected["visibility"] != "private":
+                raise
+            current = issue()
+            if current.keys() != original.keys():
+                raise CacheError("续签时快照分片清单发生变化，已停止下载")
+            # One retry per asset. A second rejection or a denied grant
+            # aborts the pull. Subsequent assets use the refreshed links.
+            download(opener, current[key], dest)
+    return list(original.values())
+
+
 def _pull(args, token, mode, selected):
     root = archive.directory(args.into.expanduser().absolute())
     _fingerprints(root, selected, args.force_toolchain)
-    grant = host_json(args.url + API + "/" + selected["snapshot_id"] + "/grant", token, grant=True)
-    assets = _assets(grant, selected)
+    grant_url = args.url + API + "/" + selected["snapshot_id"] + "/grant"
     opener = network.build_proxy_opener(mode, (stdio.NoRedirect(),))
     with tempfile.TemporaryDirectory(prefix=".pm-olean-", dir=root) as work:
         stage = Path(work)
         saved = archive.directory(stage / "assets", create=True)
-        shards = []
-        for item in assets:
-            dest = saved / item["asset_name"]
-            download(opener, item, dest)
-            if dest.name != MANIFEST:
-                shards.append(dest)
+        assets = _download_assets(opener, saved, grant_url, token, selected)
+        shards = [saved / item["asset_name"] for item in assets if item["asset_name"] != MANIFEST]
         expected = _manifest(saved / MANIFEST, selected, assets)
         files = archive.unpack(shards, stage, selected["module_count"], expected)
         if args.force_toolchain:

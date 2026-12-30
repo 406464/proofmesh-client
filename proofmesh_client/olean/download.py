@@ -20,11 +20,17 @@ class CacheError(ValueError):
     """Only messages safe for display, never upstream bodies, exceptions or URLs."""
 
 
+class TicketRejected(CacheError):
+    """The CDN rejected the request before any destination file was opened."""
+
+
 def http_failure(exc, service):
-    if exc.code == 429:
+    headers = exc.headers or {}
+    limited = headers.get("Retry-After") or headers.get("X-RateLimit-Remaining") == "0"
+    if exc.code == 429 or (service == "GitHub" and exc.code == 403 and limited):
         delay = retry_after(exc)
         detail = f"请等待 {delay} 秒后重试" if delay is not None else "请稍后重试"
-        return CacheError(f"{service} HTTP 429 请求受限，{detail}")
+        return CacheError(f"{service} HTTP {exc.code} 请求受限，{detail}")
     if service == "Host":
         detail = {
             401: "凭据未授权，请核对站点并重新登录",
@@ -32,6 +38,10 @@ def http_failure(exc, service):
             404: "未找到缓存接口或快照，请检查 Host 版本和快照编号",
             503: "缓存服务不可用，请联系管理员检查缓存仓配置",
         }.get(exc.code, "请求失败，拒绝跟随 Host 重定向")
+    elif exc.code in (401, 403, 410, 618) and not limited:
+        # Signed URLs can expire between shards. Host errors, rate limits
+        # and interrupted transfers never enter this path.
+        return TicketRejected(f"GitHub HTTP {exc.code} 下载链接被拒绝，请核对权限或稍后重试")
     else:
         detail = "下载失败，临时链接可能已过期，请重新执行 pull"
     return CacheError(f"{service} HTTP {exc.code} {detail}")

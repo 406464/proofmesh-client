@@ -15,6 +15,7 @@ from proofmesh_client.olean import archive
 
 
 HOST = "https://host.invalid"
+GRANT = HOST + olean.API + "/demo-1/grant"
 CDN = "https://objects.githubusercontent.com/file?sig=private-ticket"
 PUBLIC = "https://github.com/ProofMesh-org/pmev-packs-pilot/releases/download/v1/test.olean.tar.gz"
 REDIRECT = "https://release-assets.githubusercontent.com/file?sig=temporary-secret"
@@ -58,6 +59,7 @@ class Cache:
         }
         self.rows = [self.snapshot]
         self.changes = {}
+        self.renewals = []
         self.calls = []
         self.errors = {}
         self.files(shard((MODULE, b"new")))
@@ -70,6 +72,15 @@ class Cache:
         ]
         self.blobs = {a["url"]: data for a, data in zip(self.assets, blobs)}
         self.snapshot["total_bytes"] = sum(map(len, blobs))
+
+    def rotate(self):
+        assets = []
+        for old in self.assets:
+            url = old["url"] + f"-renewal-{len(self.renewals)}"
+            self.blobs[url] = self.blobs[old["url"]]
+            assets.append(dict(old, url=url))
+        self.renewals.append(dict(self.snapshot, assets=assets))
+        return assets
 
     def request(self, opener, req, timeout):
         url = req.full_url
@@ -86,6 +97,11 @@ class Cache:
         if req.get_method() == "POST":
             assert url == HOST + olean.API + "/" + self.snapshot["snapshot_id"] + "/grant"
             assert json.loads(req.data) == {}
+            if self.calls.count(url) > 1 and self.renewals:
+                grant = self.renewals.pop(0)
+                if isinstance(grant, int):
+                    raise HTTPError(url, grant, "secret-message", {"Retry-After": "37"}, BytesIO(b"secret-body"))
+                return response(json.dumps(grant).encode())
             return response(json.dumps(dict(self.snapshot, assets=self.assets, **self.changes)).encode())
         if url.startswith(HOST + olean.API):
             return response(json.dumps({"snapshots": self.rows}).encode())
@@ -142,6 +158,102 @@ def test_restore_multiple_shards_and_gnu_names(cache):
     assert (cache.lean / "Lesson/A.ir").read_bytes() == b"ir"
     assert (cache.lean / (mod + ".server")).read_bytes() == b"index"
     assert len(cache.calls) == 4
+
+
+@pytest.mark.parametrize("status", [401, 403, 410, 618])
+def test_expired_private_redirect_resumes_from_failed_shard(cache, capsys, status):
+    cache.files(shard((MODULE, b"new")), shard(("Lesson/A.ir", b"ir")), shard((MODULE + ".server", b"index")))
+    first, second, _ = cache.assets
+    cache.errors[second["url"]] = (302, {"Location": REDIRECT})
+    cache.errors[REDIRECT] = (status, {})
+    renewed = cache.rotate()
+    _, next_second, next_third = renewed
+    renewed.reverse()
+    assert cache.pull() == 0
+    assert cache.calls[1:] == [GRANT, first["url"], second["url"], REDIRECT, GRANT,
+                               next_second["url"], next_third["url"]]
+    assert (cache.lean / MODULE).read_bytes() == b"new"
+    assert (cache.lean / "Lesson/A.ir").read_bytes() == b"ir"
+    assert (cache.lean / (MODULE + ".server")).read_bytes() == b"index"
+    out, err = capsys.readouterr()
+    assert all(s not in out + err for s in (TOKEN, "secret", "private-ticket"))
+
+
+def test_multiple_expirations_but_only_one_retry_per_asset(cache, capsys):
+    cache.files(shard((MODULE, b"new")), shard(("Lesson/A.ir", b"ir")))
+    first = cache.assets[0]["url"]
+    a, b = cache.rotate()
+    _, second = cache.rotate()
+    for url in (first, b["url"], second["url"]):
+        cache.errors[url] = (403, {})
+    assert cache.pull() == 1
+    assert cache.calls[1:] == [GRANT, first, GRANT, a["url"], b["url"], GRANT, second["url"]]
+    assert not cache.lean.exists()
+    err = capsys.readouterr().err
+    assert "403" in err and "secret" not in err and "private-ticket" not in err
+
+
+@pytest.mark.parametrize("fault", ["asset_id", "asset_name", "sha256", "sizes", "snapshot", "url", "body"])
+def test_reject_changed_renewal_before_install(cache, fault):
+    cache.files(shard((MODULE, b"new")), shard(("Lesson/A.ir", b"ir")))
+    target = cache.lean / MODULE
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old")
+    first, second = cache.assets
+    cache.errors[second["url"]] = (403, {})
+    done, pending = cache.rotate()
+    if fault == "asset_id":
+        done["asset_id"] = 11
+    elif fault == "asset_name":
+        done["asset_name"] = "renamed.olean.tar.gz"
+    elif fault == "sha256":
+        done["sha256"] = "0" * 64
+    elif fault == "sizes":
+        done["size_bytes"] += 1
+        pending["size_bytes"] -= 1
+    elif fault == "snapshot":
+        cache.renewals[0]["snapshot_id"] = "different"
+    elif fault == "url":
+        pending["url"] = "https://other.invalid/file"
+    else:
+        cache.blobs[pending["url"]] = b"x" * pending["size_bytes"]
+    assert cache.pull() == 1
+    assert cache.calls[1:] == [GRANT, first["url"], second["url"], GRANT] + (
+        [pending["url"]] if fault == "body" else [])
+    assert target.read_bytes() == b"old"
+    assert not (cache.lean / "Lesson/A.ir").exists()
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_host_denial_on_renewal_terminates_pull(cache, capsys, status):
+    url = cache.assets[0]["url"]
+    cache.errors[url] = (403, {})
+    cache.renewals.append(status)
+    assert cache.pull() == 1
+    assert cache.calls[1:] == [GRANT, url, GRANT]
+    assert not cache.lean.exists()
+    err = capsys.readouterr().err
+    assert f"Host HTTP {status}" in err and "secret" not in err and TOKEN not in err
+    if status == 429:
+        assert "37 秒" in err
+
+
+@pytest.mark.parametrize(("visibility", "status", "headers"), [
+    ("public", 403, {}), ("private", 429, {"Retry-After": "37"}),
+    ("private", 403, {"Retry-After": "37"}), ("private", 403, {"X-RateLimit-Remaining": "0"}),
+    ("private", 502, {}),
+])
+def test_no_renewal_for_public_or_unrelated_failure(cache, capsys, visibility, status, headers):
+    cache.snapshot["visibility"] = visibility
+    url = cache.assets[0]["url"]
+    cache.errors[url] = (status, headers)
+    assert cache.pull() == 1
+    assert cache.calls[1:] == [GRANT, url]
+    if headers:
+        err = capsys.readouterr().err
+        assert "请求受限" in err
+        if "Retry-After" in headers:
+            assert "37 秒" in err
 
 
 def test_public_release_and_redirect_never_receive_member_header(cache, capsys):

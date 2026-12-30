@@ -126,7 +126,8 @@ python -I client.pyz olean pull --task T --slice frozen-ancestors --into ./LakeP
 
 - `list` 可省略筛选条件，或按 `--task`、`--project` 筛选。每行包含快照编号、合并版本、工具链、模块数、下载字节数和切片类型。
 - `pull` 在指定任务内按 `--snapshot` 或 `--slice base|frozen-ancestors|allowlist` 选择，默认取匹配项中合并版本最高的一份。同版本有多份时须指定快照编号。省略 `--task` 时只允许用 `--slice base` 或 `--snapshot` 选择公共基座。
-- 客户端先比对项目的 `lean-toolchain` 版本和 `lake-manifest.json` 原始字节 SHA-256，再请求下载票据。成员凭据只发给 Host。GitHub 下载逐分片检查大小和 SHA-256，若同时登记了 v1 清单，还会核对模块路径、字节数和摘要。过期请重新执行，遇到限流请等待提示的时间。
+- 客户端先比对项目的 `lean-toolchain` 版本和 `lake-manifest.json` 原始字节 SHA-256，再请求下载票据。成员凭据只发给 Host。GitHub 下载逐分片检查大小和 SHA-256，若同时登记了 v1 清单，还会核对模块路径、字节数和摘要。
+- 私有下载链接过期时，客户端向 Host 重新申请同一快照的授权，核对快照及全部资产的编号、文件名、大小和摘要。每个资产最多续签重试一次，当前命令内已校验的分片无需重下。续签占用 Host 授权额度。授权被拒、清单变化、限流或重试失败时会停止并清理暂存文件，遇到限流请等待提示的时间。
 - 使用可信、独占的本地工作区，停止并行构建。默认写入当前目录下的 `.lake/build/lib/lean/`，验证完整份切片后按文件原子替换。已有同名文件的回退副本需要硬链接支持。使用 `--force-toolchain` 时只下载、校验并保留 `.pm-olean-*-download/`，即使版本匹配也不会安装。请将受控分片保存在私有目录，勿提交到仓库。
 
 ## 连接失败排查
