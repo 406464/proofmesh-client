@@ -272,6 +272,44 @@ def test_late_split_cannot_replace_newer_lease_or_its_draft(released):
     assert not tracker.claims
 
 
+@pytest.mark.parametrize("switch_agent", [False, True])
+def test_explicit_newer_release_invalidates_old_claim_before_split_reply(switch_agent):
+    tracker = LeaseTracker()
+    tracker.observe("claim_node", {"agent_id": "a"}, ok_json({"node_id": "child", "lease_epoch": 1}))
+    agent = "b" if switch_agent else "a"
+    release = {"node_id": "child", "agent_id": agent, "action": "release", "lease_epoch": 2}
+    tracker.observe("manage_lease", release, ok_json({
+        "node_id": "child", "lease_epoch": 2, "released": True, "status": "OPEN",
+    }))
+    assert not tracker.claims
+    tracker.observe("decompose_node", {"node_id": "parent", "agent_id": agent}, ok_json({
+        "status": "DECOMPOSED", "kept_claim": {"node_id": "child", "lease_epoch": 2},
+    }))
+    assert not tracker.claims
+
+
+@pytest.mark.parametrize("method", ["save_checkpoint", "manage_lease", "report_failure"])
+def test_released_new_owner_cannot_revive_previous_owners_claim(method):
+    tracker = LeaseTracker()
+    old = {"node_id": "child", "lease_epoch": 1, "status": "LEASED"}
+    tracker.observe("claim_node", {"agent_id": "a"}, ok_json(old))
+    tracker.observe("claim_node", {"agent_id": "b"}, ok_json(dict(old, lease_epoch=2)))
+    assert set(tracker.claims) == {("b", "child")}
+    options = {"save_checkpoint": {"release": True, "submission_id": "s"},
+               "manage_lease": {"action": "release"},
+               "report_failure": {"failure_class": "LOCAL_STUCK", "release": True}}[method]
+    args = {"node_id": "child", "agent_id": "b", "lease_epoch": 2, **options}
+    tracker.observe(method, args, ok_json({
+        "node_id": "child", "lease_epoch": 2, "released": True, "status": "OPEN",
+    }))
+    assert not tracker.claims
+    for epoch in (1, 2):
+        tracker.observe("decompose_node", {"node_id": "parent", "agent_id": "a"}, ok_json({
+            "status": "DECOMPOSED", "replayed": True, "kept_claim": dict(old, lease_epoch=epoch),
+        }))
+        assert not tracker.claims
+
+
 def test_manage_lease_release_requires_confirmation_for_current_lease():
     tracker = LeaseTracker()
     claim = {"node_id": "n1", "lease_epoch": 1, "agent_id": "a1"}
