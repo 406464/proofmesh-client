@@ -141,6 +141,7 @@ class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
+        self.released_epochs = {}
         self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), PendingJobs(), False
         self.retired_epochs = set()
 
@@ -162,6 +163,38 @@ class LeaseTracker:
         verified = (self.draft_retired and isinstance(args.get("proof_body"), str) and bool(args["proof_body"].strip())
                     or digest_args(args, draft=True) in self.verified.get(key, ()))
         return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
+
+    def retire_through(self, node_id, epoch):
+        # Epochs belong to a node, not an agent. A new grant or a confirmed
+        # release also ends earlier grants held under a different agent ID.
+        self.released_epochs[node_id] = max(epoch, self.released_epochs.get(node_id, 0))
+        for key, held in list(self.claims.items()):
+            if key[1] == node_id and held["lease_epoch"] <= epoch:
+                self.forget(key)
+
+    def observe_release(self, args, receipt, *, current_lease=False):
+        node = args.get("node_id")
+        if (not isinstance(receipt, dict) or receipt.get("ok") is False
+                or receipt.get("released") is not True
+                or not isinstance(node, str) or receipt.get("node_id") != node):
+            return
+        epoch, requested = receipt.get("lease_epoch"), args.get("lease_epoch")
+        if type(epoch) is not int or epoch <= 0:
+            return
+        if requested is not None and (type(requested) is not int or requested != epoch):
+            return
+        owner = args.get("agent_id", receipt.get("agent_id"))
+        if receipt.get("agent_id", owner) != owner:
+            return
+        for key, held in self.claims.items():
+            if key[1] != node:
+                continue
+            if requested is None and not current_lease and held["lease_epoch"] < epoch:
+                return
+            if held["lease_epoch"] == epoch and owner is not None and key[0] != owner:
+                return
+        self.retire_through(node, epoch)
+        return True
 
     def track(self, name, args, data):
         if isinstance(args, dict) and all(isinstance(args.get(k, ""), str) for k in ("node_id", "agent_id", "submission_id")):
@@ -190,7 +223,20 @@ class LeaseTracker:
     def observe(self, name, args, response):
         if not isinstance(args, dict):
             return
-        if not request_succeeded(response):
+        success = request_succeeded(response)
+        if success and name == "manage_lease" and args.get("action") == "release":
+            # Omitting the epoch releases the Host's current lease. Another
+            # proxy may have reclaimed the node since our last observation.
+            if "lease_epoch" in args and args["lease_epoch"] is None:
+                return
+            return self.observe_release(args, tool_data(response), current_lease=True)
+        if success and (name == "report_failure" or (name == "save_checkpoint" and args.get("release") is True)):
+            receipt = tool_data(response)
+            # Older Hosts can omit these fields. Preserve the legacy fallback
+            # for such replies without using them as a cross-agent watermark.
+            if isinstance(receipt, dict) and all(k in receipt for k in ("node_id", "lease_epoch", "released")):
+                return self.observe_release(args, receipt)
+        if not success:
             res = response.get("result") if isinstance(response, dict) else None
             rejected = isinstance(res, dict) and res.get("isError")
             if is_draft(name, args) and rejected:
@@ -256,6 +302,12 @@ class LeaseTracker:
             if (claim["node_id"], claim["lease_epoch"]) in self.retired_epochs:
                 return True
             key = lease_key(claim)
+            # A delayed split can arrive before its release receipt. Never
+            # replace a newer claim (or discard its pending draft) on replay.
+            if claim["lease_epoch"] <= self.released_epochs.get(key[1], -1):
+                return True
+            if claim["lease_epoch"] > 1:
+                self.retire_through(key[1], claim["lease_epoch"] - 1)
             if self.claims.get(key) != claim:
                 self.forget(key)
             self.claims[key] = claim

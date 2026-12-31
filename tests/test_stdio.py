@@ -383,6 +383,165 @@ def test_report_failure_auto_release(fake_host, options, receipt, expected):
     assert [(r["node_id"], r["lease_epoch"], r["release"]) for r in releases] == [("n1", 3, True)] * expected
 
 
+def test_manage_lease_release_does_not_repeat_on_exit(fake_host):
+    fake_host.tool_results["manage_lease"] = {
+        "node_id": "n1", "lease_epoch": 3, "version": 1, "status": "OPEN",
+        "released": True, "replayed": False,
+    }
+    assert not _submit_and_close(fake_host, "manage_lease", action="release")
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_release_without_epoch_observes_external_reclaim_on_exit(fake_host, replay):
+    # Another proxy owned by the same agent reclaimed n1 after our claim.
+    fake_host.tool_results["manage_lease"] = {
+        "node_id": "n1", "lease_epoch": 4, "version": 1, "status": "OPEN",
+        "released": True, "replayed": False,
+    }
+    fake_host.tool_results["decompose_node"] = {
+        "status": "DECOMPOSED", "replayed": True,
+        "kept_claim": {"node_id": "n1", "lease_epoch": 4, "status": "LEASED"},
+    }
+    with fake_host as host:
+        with _tool_proxy(host.origin, "--auto-release") as call:
+            assert call("claim_node", {"agent_id": "a1"})["result"]
+            args = {"agent_id": "a1", "node_id": "n1", "action": "release"}
+            assert call("manage_lease", args, 2)["result"]
+            if replay:
+                assert call("decompose_node", {"agent_id": "a1", "node_id": "parent"}, 3)["result"]
+        assert not any(m.get("params", {}).get("name") == "save_checkpoint" for m in host.mcp_calls)
+
+
+def test_implicit_release_retires_only_confirmed_epochs():
+    tracker = LeaseTracker()
+    claim = {"node_id": "child", "agent_id": "a", "lease_epoch": 1}
+    tracker.observe("claim_node", claim, ok_json(claim))
+    draft = dict(claim, mode="draft", submission_id="d", proof_body="by trivial")
+    tracker.observe("submit_proof", draft, ok_json({"pending": True, "job_id": "old-draft"}))
+    args = {"node_id": "child", "action": "release"}
+    receipt = ok_json({"node_id": "child", "lease_epoch": 2, "released": True})
+    for epoch in (1, None, 2.0, True):
+        tracker.observe("manage_lease", dict(args, lease_epoch=epoch), receipt)
+        assert tracker.claims[("a", "child")] == claim
+        assert "old-draft" in tracker.pending
+    tracker.observe("manage_lease", args, receipt)
+    assert tracker.released_epochs["child"] == 2
+    assert not tracker.claims and "old-draft" not in tracker.pending
+    newest = dict(claim, lease_epoch=3)
+    tracker.observe("claim_node", newest, ok_json(newest))
+    tracker.observe("manage_lease", args, receipt)
+    assert tracker.claims[("a", "child")] == newest
+
+
+@pytest.mark.parametrize("claim_seen", [False, True])
+def test_manage_lease_release_retires_pruned_epoch_on_late_split(claim_seen):
+    tracker = LeaseTracker()
+    split = {"node_id": "parent", "lease_epoch": 1, "agent_id": "a1"}
+    child = {"node_id": "child", "lease_epoch": 3, "status": "LEASED"}
+    reply = ok_json({"status": "DECOMPOSED", "kept_claim": child})
+    if claim_seen:
+        tracker.observe("decompose_node", split, reply)
+        assert tracker.claims
+    args = {"action": "release", "node_id": "child", "lease_epoch": 3, "agent_id": "a1"}
+    tracker.observe("manage_lease", args, ok_json(dict(child, released=True, status="PRUNED")))
+    tracker.observe("decompose_node", split, reply)
+    assert not tracker.claims
+    newer = dict(child, lease_epoch=4)
+    tracker.observe("decompose_node", split, ok_json({"status": "DECOMPOSED", "kept_claim": newer}))
+    assert tracker.claims[("a1", "child")]["lease_epoch"] == 4
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_late_split_cannot_replace_newer_lease_or_its_draft(released):
+    tracker = LeaseTracker()
+    split = {"node_id": "parent", "agent_id": "a1", "lease_epoch": 2}
+    older = {"node_id": "child", "agent_id": "a1", "lease_epoch": 3}
+    active = dict(older, lease_epoch=4)
+    tracker.observe("claim_node", active, ok_json(active))
+    draft = dict(active, mode="draft", submission_id="d", proof_body="by trivial")
+    tracker.observe("submit_proof", draft, ok_json({"pending": True, "job_id": "new-draft"}))
+    if released:
+        tracker.observe("manage_lease", dict(older, action="release"),
+                        ok_json(dict(older, released=True, status="PRUNED")))
+        assert tracker.released_epochs["child"] == 3
+    replay = ok_json({"status": "DECOMPOSED", "replayed": True, "kept_claim": older})
+    tracker.observe("decompose_node", split, replay)
+    assert tracker.claims[("a1", "child")] == active
+    assert "new-draft" in tracker.pending
+    tracker.observe("manage_lease", dict(active, action="release"), ok_json(dict(active, released=True)))
+    tracker.observe("decompose_node", split, replay)
+    assert not tracker.claims
+
+
+@pytest.mark.parametrize("switch_agent", [False, True])
+def test_explicit_newer_release_invalidates_old_claim_before_split_reply(switch_agent):
+    tracker = LeaseTracker()
+    tracker.observe("claim_node", {"agent_id": "a"}, ok_json({"node_id": "child", "lease_epoch": 1}))
+    agent = "b" if switch_agent else "a"
+    release = {"node_id": "child", "agent_id": agent, "action": "release", "lease_epoch": 2}
+    tracker.observe("manage_lease", release, ok_json({
+        "node_id": "child", "lease_epoch": 2, "released": True, "status": "OPEN",
+    }))
+    assert not tracker.claims
+    tracker.observe("decompose_node", {"node_id": "parent", "agent_id": agent}, ok_json({
+        "status": "DECOMPOSED", "kept_claim": {"node_id": "child", "lease_epoch": 2},
+    }))
+    assert not tracker.claims
+
+
+@pytest.mark.parametrize("method", ["save_checkpoint", "manage_lease", "report_failure"])
+def test_released_new_owner_cannot_revive_previous_owners_claim(method):
+    tracker = LeaseTracker()
+    old = {"node_id": "child", "lease_epoch": 1, "status": "LEASED"}
+    tracker.observe("claim_node", {"agent_id": "a"}, ok_json(old))
+    tracker.observe("claim_node", {"agent_id": "b"}, ok_json(dict(old, lease_epoch=2)))
+    assert set(tracker.claims) == {("b", "child")}
+    options = {"save_checkpoint": {"release": True, "submission_id": "s"},
+               "manage_lease": {"action": "release"},
+               "report_failure": {"failure_class": "LOCAL_STUCK", "release": True}}[method]
+    args = {"node_id": "child", "agent_id": "b", "lease_epoch": 2, **options}
+    tracker.observe(method, args, ok_json({
+        "node_id": "child", "lease_epoch": 2, "released": True, "status": "OPEN",
+    }))
+    assert not tracker.claims
+    for epoch in (1, 2):
+        tracker.observe("decompose_node", {"node_id": "parent", "agent_id": "a"}, ok_json({
+            "status": "DECOMPOSED", "replayed": True, "kept_claim": dict(old, lease_epoch=epoch),
+        }))
+        assert not tracker.claims
+
+
+def test_manage_lease_release_requires_confirmation_for_current_lease():
+    tracker = LeaseTracker()
+    claim = {"node_id": "n1", "lease_epoch": 1, "agent_id": "a1"}
+    key = ("a1", "n1")
+    tracker.observe("claim_node", claim, ok_json(claim))
+    tracker.observe("submit_proof", dict(claim, mode="draft", submission_id="d", proof_body="by trivial"),
+                    ok_json({"pending": True, "job_id": "pending-draft"}))
+    args = {"action": "release", "node_id": "n1"}
+    receipt = {"node_id": "n1", "lease_epoch": 1, "released": True}
+    for invalid in (None, {}, {"released": True}, dict(receipt, ok=False), dict(receipt, released=False),
+                    dict(receipt, node_id="n2"), dict(receipt, agent_id="a2"), dict(receipt, lease_epoch=0),
+                    dict(receipt, lease_epoch=True), dict(receipt, lease_epoch=1.0)):
+        tracker.observe("manage_lease", args, ok_json(invalid))
+        assert tracker.claims[key] == claim
+    refused = ok_json(receipt)
+    refused["result"]["isError"] = True
+    tracker.observe("manage_lease", args, refused)
+    for changed in ({"lease_epoch": 2}, {"agent_id": "a2"}, {"action": "status"}, {"action": "renew"}):
+        tracker.observe("manage_lease", dict(args, **changed), ok_json(receipt))
+    assert tracker.claims[key] == claim
+    assert not tracker.released_epochs
+    assert "pending-draft" in tracker.pending
+    tracker.observe("manage_lease", args, ok_json(receipt))
+    assert key not in tracker.claims
+    assert "pending-draft" not in tracker.pending
+    renewed = dict(claim, lease_epoch=2)
+    tracker.observe("claim_node", renewed, ok_json(renewed))
+    tracker.observe("manage_lease", args, ok_json(receipt))
+    assert tracker.claims[key] == renewed
+
+
 def test_proxy_does_not_auto_release_a_pending_submission(fake_host):
     fake_host.tool_results["submit_proof"] = {"pending": True, "job_id": "test-job"}
     assert not _submit_and_close(fake_host, "submit_proof", submission_id="s1", proof_body="by trivial")
