@@ -188,6 +188,26 @@ def _granted_devices(url, account, request_roles, install, cached_member):
     return member, issued
 
 
+def _apply_planner(url, path, host, member, request):
+    path = path.expanduser()
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("请指定普通文件作为 Prover 凭据，不能使用符号链接")
+    # Installer-managed credentials encode both identities. In particular,
+    # reject another site's file before sending a bearer to the requested URL.
+    folder = path.resolve().parent
+    if folder.parent.parent == host.parent.resolve():
+        if folder.parent != host.resolve():
+            raise ValueError("申请凭据属于其他站点，请核对 Host 和 Prover 凭据文件。")
+        try:
+            owner = bytes.fromhex(folder.name).decode()
+        except ValueError:
+            raise ValueError("无法识别申请凭据的成员目录") from None
+        if not owner or (member is not None and owner != member):
+            raise ValueError("申请凭据与本机设备账号不一致，请核对账号。")
+        member = owner
+    return planner.apply_for_login(url, stdio.read_token_file(path), member, request)
+
+
 def device_paths(
     args, url, install, roles, *, authorize, valid_device, request, commit_credential_files
 ):
@@ -204,6 +224,12 @@ def device_paths(
             return reused
 
     request_roles = roles - reused.keys()
+    application = getattr(args, "apply_planner_with", None)
+    applicant = None
+    if application is not None and "planner" in request_roles:
+        if not install and len(roles) == 1 and not args.token_out and (root / "token").exists():
+            raise ValueError("已有默认凭据，请用 --token-out 指定新的 Planner 凭据路径后再申请")
+        applicant = _apply_planner(url, application, host, cached_member, request)
     try:
         account = authorize(url, request_roles)
     except HTTPError as exc:
@@ -219,6 +245,8 @@ def device_paths(
             return reused
         raise
 
+    if applicant is not None and account.get("member_id") != applicant:
+        raise ValueError("设备授权与申请账号不一致，未保存新凭据。请在个人中心核对并撤销误签的凭据。")
     member, issued = _granted_devices(
         url, account, request_roles, install, cached_member if reused else None
     )

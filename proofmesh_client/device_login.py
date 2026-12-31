@@ -124,6 +124,8 @@ def login(args):
         roles = set(args.role or ["prover"])
     if "trusted_verifier" in roles:
         raise ValueError(VERIFIER_NOTICE)
+    if getattr(args, "apply_planner_with", None) is not None and "planner" not in roles:
+        raise ValueError("--apply-planner-with 仅用于申请 Planner，请选择 --role planner 或 --install planner")
     if args.token_out and (install or len(roles) != 1):
         raise ValueError("--token-out requires one explicit login role")
     if args.token_out and args.token_out.expanduser().exists():
@@ -260,6 +262,10 @@ def add_login(commands):
     parser.add_argument("--url", required=True)
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)
+    parser.add_argument(
+        "--apply-planner-with", type=Path, metavar="PROVER_TOKEN_FILE",
+        help="使用同一 Host 的 Prover 凭据文件，交互确认开通 Planner 后继续设备授权",
+    )
     parser.add_argument("--reauthorize", action="store_true", help="sign in again to switch GitHub accounts")
     parser.add_argument(
         "--proxy",
