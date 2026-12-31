@@ -170,7 +170,7 @@ class LeaseTracker:
             if key[1] == node_id and held["lease_epoch"] <= epoch:
                 self.forget(key)
 
-    def observe_release(self, args, receipt):
+    def observe_release(self, args, receipt, *, current_lease=False):
         node = args.get("node_id")
         if (not isinstance(receipt, dict) or receipt.get("ok") is False
                 or receipt.get("released") is not True
@@ -187,7 +187,7 @@ class LeaseTracker:
         for key, held in self.claims.items():
             if key[1] != node:
                 continue
-            if requested is None and held["lease_epoch"] < epoch:
+            if requested is None and not current_lease and held["lease_epoch"] < epoch:
                 return
             if held["lease_epoch"] == epoch and owner is not None and key[0] != owner:
                 return
@@ -209,7 +209,11 @@ class LeaseTracker:
             return
         success = request_succeeded(response)
         if success and name == "manage_lease" and args.get("action") == "release":
-            return self.observe_release(args, tool_data(response))
+            # Omitting the epoch releases the Host's current lease. Another
+            # proxy may have reclaimed the node since our last observation.
+            if "lease_epoch" in args and args["lease_epoch"] is None:
+                return
+            return self.observe_release(args, tool_data(response), current_lease=True)
         if success and (name == "report_failure" or (name == "save_checkpoint" and args.get("release") is True)):
             receipt = tool_data(response)
             # Older Hosts can omit these fields. Preserve the legacy fallback
