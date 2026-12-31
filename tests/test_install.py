@@ -347,14 +347,22 @@ def test_interactive_cancel_does_not_replace_install(home, fake_host):
     assert not host.requests
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell installer")
-def test_powershell_install_and_reinstall(home, fake_host):
+def test_powershell_install_and_reinstall(home, fake_host, monkeypatch):
+    # A second launcher later on PATH must not shadow the working one.
+    launcher = "py.exe" if shutil.which("py.exe") else "python.exe"
+    (home / launcher).touch()
+    monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + str(home))
     fake_host.bundle = home / "dist"
     bundle.build(fake_host.bundle)
     with fake_host as host:
         script = (host.bundle / "install.ps1").read_text().replace("__ORIGIN__", host.origin)
         installer = home / "install.ps1"
         installer.write_text(script, encoding="utf-8-sig")
-        for _ in range(2):
+        for attempt in range(2):
+            if attempt:
+                # An unavailable launcher default must not block versioned probes.
+                monkeypatch.delenv("PYLAUNCHER_ALLOW_INSTALL", raising=False)
+                monkeypatch.setenv("PY_PYTHON", "3.0")
             subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                             "-File", str(installer), "1", "2"], timeout=40, check=True)
             assert (home / "ProofMesh/v3/client.pyz").read_bytes() == (host.bundle / "client.pyz").read_bytes()
