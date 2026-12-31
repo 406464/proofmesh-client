@@ -127,8 +127,8 @@ python -I client.pyz olean pull --task T --slice frozen-ancestors --into ./LakeP
 ```
 
 - `list` 可省略筛选条件，或按 `--task`、`--project` 筛选。每行包含快照编号、合并版本、工具链、模块数、下载字节数和切片类型。
-- `pull` 在指定任务内按 `--snapshot` 或 `--slice base|frozen-ancestors|allowlist` 选择，默认取匹配项中合并版本最高的一份。同版本有多份时须指定快照编号。省略 `--task` 时只允许用 `--slice base` 或 `--snapshot` 选择公共基座。
-- 客户端先比对项目的 `lean-toolchain` 版本和 `lake-manifest.json` 原始字节 SHA-256，再请求下载票据。成员凭据只发给 Host。GitHub 下载逐分片检查大小和 SHA-256。安装必须有可信导出端登记的 `olean-manifest.v1.json`，顶层 `artifact_layout` 为 `single-olean-v1`。客户端逐模块核对路径、字节数和摘要。
+- `pull` 在指定任务内按 `--snapshot` 或 `--slice base|frozen-ancestors|allowlist` 选择，默认取匹配项中合并版本最高的一份。同版本有多份时须指定快照编号。单独使用 `--project P` 只选择该项目的独立快照，忽略项目中的任务快照。两者同时提供时须同时匹配任务和项目。不指定任务和项目时，只能用 `--slice base` 或 `--snapshot` 选择公共基座。
+- 客户端先比对项目的 `lean-toolchain` 版本和 `lake-manifest.json` 原始字节 SHA-256，再请求下载票据。成员凭据只发给 Host。公共基座从 `ProofMesh-org/pmev-packs-pilot` 的 GitHub Release 下载。私有快照由 Host 提取 GitHub 的 302 临时地址。直链和后续重定向仅接受 `objects.githubusercontent.com` 或 `release-assets.githubusercontent.com` 的 HTTPS 签名地址。下载逐分片检查大小和 SHA-256。安装必须有可信导出端登记的 `olean-manifest.v1.json`，顶层 `artifact_layout` 为 `single-olean-v1`。客户端逐模块核对路径、字节数和摘要。
 - v1 只安装传统单文件 `.olean` 模块。Lean 新式 `module` 需要配套文件，请在完整工程中构建。若本批任一目标已存在同模块的 `.olean.server`、`.olean.private`、`.ir` 或 `.ir.sig` 等配套文件，客户端会在替换前拒绝整批安装，保留原工作区。请改用干净的同版本工程，避免混用产物。旧快照迁移见[兼容说明](docs/COMPATIBILITY.md)。
 - 私有下载链接过期时，客户端向 Host 重新申请同一快照的授权，核对快照及全部资产的编号、文件名、大小和摘要。每个资产最多续签重试一次，当前命令内已校验的分片无需重下。续签占用 Host 授权额度。授权被拒、清单变化、限流或重试失败时会停止并清理暂存文件，遇到限流请等待提示的时间。
 - 使用可信、独占的本地工作区，停止并行构建。默认写入当前目录下的 `.lake/build/lib/lean/`，验证完整份切片后按文件原子替换。已有同名文件的回退副本需要硬链接支持。使用 `--force-toolchain` 时只下载、校验并保留 `.pm-olean-*-download/`，即使版本匹配也不会安装。请将受控分片保存在私有目录，勿提交到仓库。

@@ -62,7 +62,8 @@ def _members(stream):
             long_name = None
         else:
             raise CacheError("tar 只允许大小受限的普通缓存文件")
-        _read(stream, -info.size % len(ZERO))
+        if any(_read(stream, -info.size % len(ZERO))):
+            raise CacheError("tar 文件间的填充数据无效")
     # Read through gzip's CRC and reject hidden second archives or huge padding.
     tail = stream.read(1024**2 + 1)
     if long_name or not len(ZERO) <= len(tail) <= 1024**2 or any(tail):

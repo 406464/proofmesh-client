@@ -1,12 +1,15 @@
 """Exercise the member CLI with a fake Host and a separate credential-free CDN."""
 
+from email.message import Message
+import gzip
 from hashlib import sha256
 from io import BytesIO
 import json
 import os
 import tarfile
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
+import zipfile
 
 import pytest
 
@@ -17,7 +20,7 @@ from proofmesh_client.olean import archive
 HOST = "https://host.invalid"
 GRANT = HOST + olean.API + "/demo-1/grant"
 CDN = "https://objects.githubusercontent.com/file?sig=private-ticket"
-PUBLIC = "https://github.com/ProofMesh-org/pmev-packs-pilot/releases/download/v1/test.olean.tar.gz"
+PUBLIC = "https://github.com/ProofMesh-org/pmev-packs-pilot/releases/download/v1/"
 REDIRECT = "https://release-assets.githubusercontent.com/file?sig=temporary-secret"
 COMPILER = "leanprover/lean4:v4.36.0"
 MODULE = "Lesson/A.olean"
@@ -66,7 +69,7 @@ class Cache:
 
     def files(self, *blobs, modules=None, layout="single-olean-v1", manifest=True):
         self.assets = [
-            {"asset_id": i, "asset_name": f"part-{i}.olean.tar.gz", "size_bytes": len(data),
+            {"asset_id": i, "asset_name": f"part-{i:04}.olean.tar.gz", "size_bytes": len(data),
              "sha256": sha256(data).hexdigest(), "url": CDN + str(i)}
             for i, data in enumerate(blobs, 1)
         ]
@@ -104,6 +107,16 @@ class Cache:
             assets.append(dict(old, url=url))
         self.renewals.append(dict(self.snapshot, assets=assets))
         return assets
+
+    def use_url(self, asset, url):
+        self.blobs[url] = self.blobs[asset["url"]]
+        asset["url"] = url
+
+    def public_base(self):
+        self.snapshot.update(slice="base", task_id=None, project_id=None, scope_kind="base", visibility="public")
+        self.files(shard((MODULE, b"new")))
+        for asset in self.assets:
+            self.use_url(asset, PUBLIC + asset["asset_name"])
 
     def request(self, opener, req, timeout):
         url = req.full_url
@@ -263,10 +276,11 @@ def test_host_denial_on_renewal_terminates_pull(cache, capsys, status):
     ("private", 502, {}),
 ])
 def test_no_renewal_for_public_or_unrelated_failure(cache, capsys, visibility, status, headers):
-    cache.snapshot["visibility"] = visibility
+    if visibility == "public":
+        cache.public_base()
     url = cache.assets[0]["url"]
     cache.errors[url] = (status, headers)
-    assert cache.pull() == 1
+    assert cache.pull("--snapshot", "demo-1", task=visibility == "private") == 1
     assert cache.calls[1:] == [GRANT, url]
     if headers:
         err = capsys.readouterr().err
@@ -276,15 +290,14 @@ def test_no_renewal_for_public_or_unrelated_failure(cache, capsys, visibility, s
 
 
 def test_public_release_and_redirect_never_receive_member_header(cache, capsys):
-    cache.snapshot.update(slice="base", task_id=None, project_id=None, scope_kind="base", visibility="public")
-    cache.files(shard((MODULE, b"new")))
+    cache.public_base()
     cache.rows.append(dict(cache.snapshot, snapshot_id="private", merge_version=6,
                            task_id="T", scope_kind="task", visibility="private"))
-    cache.blobs[REDIRECT] = cache.blobs[cache.assets[0]["url"]]
-    cache.assets[0]["url"] = PUBLIC
-    cache.errors[PUBLIC] = (302, {"Location": REDIRECT})
+    url = cache.assets[0]["url"]
+    cache.blobs[REDIRECT] = cache.blobs[url]
+    cache.errors[url] = (302, {"Location": REDIRECT})
     assert cache.pull("--slice", "base", task=False) == 0
-    assert cache.calls[-3:] == [PUBLIC, REDIRECT, cache.assets[-1]["url"]]
+    assert cache.calls[-3:] == [url, REDIRECT, cache.assets[-1]["url"]]
     out, err = capsys.readouterr()
     assert all(s not in out + err for s in (TOKEN, "temporary-secret", PUBLIC))
 
@@ -325,7 +338,7 @@ def test_fingerprint_before_grant_and_download_only_override(cache, capsys, file
     assert cache.pull("--force-toolchain") == 0
     assert not (cache.root / ".lake").exists()
     [folder] = cache.root.glob(".pm-olean-*-download")
-    assert (folder / "part-1.olean.tar.gz").read_bytes() == cache.blobs[cache.assets[0]["url"]]
+    assert (folder / "part-0001.olean.tar.gz").read_bytes() == cache.blobs[cache.assets[0]["url"]]
 
 
 @pytest.mark.parametrize("fault", ["missing", "ambiguous", "unscoped", "drift", "duplicate", "unfiltered"])
@@ -392,10 +405,12 @@ def test_old_snapshot_only_allowed_for_download(cache, capsys, option):
     cache.files(shard((MODULE, b"new")), **option)
     assert cache.pull() == 1
     assert "清单" in capsys.readouterr().err
+    if option == {"manifest": False}:
+        assert cache.calls[1:] == [GRANT]
     assert cache.pull("--force-toolchain") == 0
     assert not (cache.root / ".lake").exists()
     [folder] = cache.root.glob(".pm-olean-*-download")
-    assert (folder / "part-1.olean.tar.gz").read_bytes() == cache.blobs[cache.assets[0]["url"]]
+    assert (folder / "part-0001.olean.tar.gz").read_bytes() == cache.blobs[cache.assets[0]["url"]]
 
 
 @pytest.mark.parametrize("options", [[], ["--force-toolchain"]])
@@ -548,5 +563,171 @@ def test_expansion_limit_before_destination(cache, monkeypatch):
 
 def test_truncated_gzip_fails_even_if_transport_hash_matches(cache):
     cache.files(shard((MODULE, b"new"))[:-5])
+    assert cache.pull() == 1
+    assert not cache.lean.exists()
+
+
+def test_private_grant_and_renewal_accept_both_signed_asset_hosts(cache, capsys):
+    # Host consumes GitHub's 302 before returning its Location as assets[].url.
+    first, manifest = cache.assets
+    cache.use_url(first, REDIRECT)
+    cache.errors[manifest["url"]] = (403, {})
+    _, fresh = cache.rotate()
+    cache.use_url(fresh, REDIRECT + "-renewed")
+    assert cache.pull() == 0
+    assert cache.calls[1:] == [GRANT, REDIRECT, manifest["url"], GRANT, fresh["url"]]
+    assert (cache.lean / MODULE).read_bytes() == b"new"
+    output = capsys.readouterr()
+    assert all(secret not in output.out + output.err for secret in (TOKEN, "secret", "private-ticket"))
+
+
+@pytest.mark.parametrize("suffix", [
+    ":443/file?sig=x", "/file", "/file?", "/?sig=x", "//file?sig=x", "/%2fother?sig=x",
+    "/file?sig=x#fragment", "/a/../file?sig=x", ".invalid/file?sig=x", "@other.invalid/file?sig=x",
+    "/file?sig=" + "x" * 8192,
+])
+@pytest.mark.parametrize("domain", ["objects.githubusercontent.com", "release-assets.githubusercontent.com"])
+def test_cdn_checks_apply_before_first_download_and_after_redirect(cache, domain, suffix, capsys):
+    bad = "https://" + domain + suffix
+    asset = cache.assets[-1]
+    good = asset["url"]
+    asset["url"] = bad
+    assert cache.pull() == 1
+    assert cache.calls[1:] == [GRANT]
+    asset["url"] = good
+    first = cache.assets[0]["url"]
+    cache.errors[first] = (302, {"Location": bad})
+    assert cache.pull() == 1
+    assert cache.calls[-2:] == [GRANT, first]
+    assert not cache.lean.exists()
+    assert "sig=" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", [
+    CDN, PUBLIC + "wrong.olean.tar.gz", PUBLIC.replace("pmev-packs-pilot", "wrong") + "part-0001.olean.tar.gz",
+    PUBLIC.replace("/v1/", "/../") + "part-0001.olean.tar.gz",
+])
+def test_public_grant_binds_release_asset_name_and_repo(cache, bad):
+    cache.public_base()
+    cache.assets[0]["url"] = bad
+    assert cache.pull("--slice", "base", task=False) == 1
+    assert cache.calls[1:] == [GRANT]
+
+
+def test_private_grant_cannot_downgrade_to_public_url(cache):
+    cache.assets[0]["url"] = PUBLIC + cache.assets[0]["asset_name"]
+    assert cache.pull() == 1
+    assert cache.calls[1:] == [GRANT]
+
+
+@pytest.mark.parametrize("change", [
+    {"scope_kind": "project"}, {"scope_kind": "base"}, {"visibility": "public"},
+    {"access_policy": "open"}, {"access_policy": "project_members", "project_id": None},
+    {"merge_version": 2**31}, {"project_id": "p\n"}, {"project_id": "测" * 171},
+])
+def test_snapshot_must_match_host_scope_and_policy_before_grant(cache, change):
+    cache.snapshot.update(change)
+    assert cache.pull() == 1
+    assert len(cache.calls) == 1
+    assert not cache.lean.exists()
+
+
+def test_project_only_selects_standalone_project_not_higher_task_version(cache):
+    cache.snapshot.update(scope_kind="project", task_id=None, access_policy="project_members")
+    cache.rows.append(dict(cache.snapshot, snapshot_id="other", scope_kind="task", task_id="T", merge_version=7))
+    assert cache.pull("--project", "p", task=False) == 0
+    assert cache.calls[0] == HOST + olean.API + "?project_id=p"
+    assert cache.calls[1] == GRANT
+    assert (cache.lean / MODULE).read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("field,value", [("--task", "测" * 171), ("--project", "p\x7f"), ("--task", "")])
+def test_invalid_filter_never_leaves_client(cache, field, value):
+    assert cli.main(["olean", "list", field, value]) == 1
+    assert not cache.calls
+
+
+@pytest.mark.parametrize("bad", ["part-0002.olean.tar.gz", "part-01.olean.tar.gz", "other.olean.tar.gz"])
+def test_v1_requires_contiguous_exporter_shards_before_download(cache, bad):
+    cache.assets[0]["asset_name"] = bad
+    assert cache.pull() == 1
+    assert cache.calls[1:] == [GRANT]
+
+
+@pytest.mark.parametrize("where", ["list", "grant", "cdn"])
+def test_offline_is_bounded_and_redacted(cache, monkeypatch, where, capsys):
+    at = {"list": 1, "grant": 2, "cdn": 3}[where]
+
+    def disconnected(opener, request, timeout):
+        if len(cache.calls) + 1 == at:
+            cache.calls.append(request.full_url)
+            raise URLError(f"offline {TOKEN} {request.full_url} secret")
+        return cache.request(opener, request, timeout)
+
+    monkeypatch.setattr(network, "open_request", disconnected)
+    assert cache.pull() == 1
+    assert len(cache.calls) == at
+    assert not cache.lean.exists()
+    text = capsys.readouterr().err
+    assert "网络" in text
+    assert not any(secret in text for secret in ("secret", TOKEN, "private-ticket"))
+
+
+@pytest.mark.parametrize(("status", "code", "hint"), [
+    (400, "invalid_olean_filter", "筛选"), (400, "invalid_olean_snapshot", "快照"),
+    (403, "olean_cache_forbidden", "权限"), (404, "olean_cache_not_found", "快照"),
+    (429, "olean_quota_exhausted", "37 秒"), (502, "olean_cache_upstream", "换签"),
+    (503, "olean_cache_unconfigured", "缓存仓"), (503, "olean_cache_storage", "存储"),
+])
+def test_host_error_codes_are_actionable_without_reflecting_bodies(cache, monkeypatch, status, code, hint, capsys):
+    def reject(opener, request, timeout):
+        payload = json.dumps({"error": code, "message": "secret " + TOKEN}).encode()
+        cache.calls.append(request.full_url)
+        raise HTTPError(request.full_url, status, "secret", {"Retry-After": "37"}, BytesIO(payload))
+
+    monkeypatch.setattr(network, "open_request", reject)
+    assert cache.pull() == 1
+    assert len(cache.calls) == 1
+    err = capsys.readouterr().err
+    assert f"Host HTTP {status}" in err and hint in err
+    assert "secret" not in err and TOKEN not in err and "重定向" not in err
+
+
+def test_zip_disguised_as_valid_shard_never_extracts(cache):
+    blob = BytesIO()
+    with zipfile.ZipFile(blob, "w") as payload:
+        payload.writestr("../outside.olean", b"unsafe")
+    cache.files(blob.getvalue())
+    assert cache.pull() == 1
+    assert not cache.lean.exists() and not (cache.root / "outside.olean").exists()
+
+
+def test_reject_nonzero_tar_padding_even_with_valid_hash(cache, capsys):
+    raw = bytearray(gzip.decompress(shard((MODULE, b"new"))))
+    raw[tarfile.BLOCKSIZE + len(b"new")] = 1
+    cache.files(gzip.compress(raw))
+    assert cache.pull() == 1
+    assert "填充" in capsys.readouterr().err
+    assert not cache.lean.exists()
+
+
+def test_multiple_location_headers_do_not_choose_a_redirect(cache):
+    headers = Message()
+    headers["Location"] = REDIRECT
+    headers["Location"] = "https://unrelated.invalid/file"
+    first = cache.assets[0]["url"]
+    cache.errors[first] = (302, headers)
+    assert cache.pull() == 1
+    assert cache.calls[1:] == [GRANT, first]
+    assert not cache.lean.exists()
+
+
+@pytest.mark.parametrize("field", ["schema_version", "module_count", "merge_version"])
+def test_manifest_booleans_are_not_version_or_count(cache, field):
+    cache.snapshot["merge_version"] = 1
+    cache.files(shard((MODULE, b"new")))
+    manifest = json.loads(cache.blobs[cache.assets[-1]["url"]])
+    manifest[field] = True
+    cache.set_manifest(manifest)
     assert cache.pull() == 1
     assert not cache.lean.exists()
