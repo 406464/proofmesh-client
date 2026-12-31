@@ -531,6 +531,17 @@ def test_installed_console_command_format(home, monkeypatch, capsys, proxy):
     elif proxy:
         assert f'"--proxy", "{proxy}"' in output.out
 
+@pytest.mark.parametrize("role", ["prover", "planner"])
+def test_config_explains_mcp_reload_for_manual_and_agent_setup(home, capsys, role):
+    device_login.show_config("https://example.org", role, home / f"{role}.token")
+    manual, rest = capsys.readouterr().out.split("复制开始", 1)
+    agent = rest.split("复制结束", 1)[0]
+    for instructions in (manual, agent):
+        assert "刷新 MCP 连接" in instructions and "重启客户端" in instructions
+    assert agent.index("刷新 MCP 连接") < agent.index("initialize") < agent.index("tools/list")
+    assert "暂时不要领取任务" in agent
+
+
 def test_device_pat_one_grant_multiple_roles(home, fake_host, capsys):
     fake_host.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
                                     "token": "pmt_" + secrets.token_urlsafe(32)}

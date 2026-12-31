@@ -180,6 +180,8 @@ def show_config(url, role, path, proxy=None):
     argv += ["--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
     print(f"""
+首次写入或更新配置后，请在 AI 客户端刷新 MCP 连接或重启客户端，以加载工具列表。
+
 方式一：手动配置 MCP
 将下面的启动命令填入你的 Agent 的 MCP 配置，服务名称填 {name}，连接方式选 stdio。
 如果命令和参数分开填写，请按方式二中的 command 和 args 填写。
@@ -192,6 +194,7 @@ def show_config(url, role, path, proxy=None):
 command：{command}
 args：{json.dumps(argv, ensure_ascii=False)}
 
+写入配置后请刷新 MCP 连接。如无法刷新，请提示我重启客户端再检查工具列表。
 请保留其他服务。同名冲突先问我。只传入 token 文件路径，不要读取、打印或复制令牌内容。
 配置后请通过 MCP 执行 initialize 和 tools/list，汇报连接结果和可用工具。
 如需重启或授权，请说明具体操作。暂时不要领取任务。
