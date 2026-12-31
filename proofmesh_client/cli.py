@@ -119,7 +119,7 @@ def main(argv=None):
         with exc:
             message, details = stdio.http_error_details(exc)
             detail = device_login._error_detail(exc)
-        if details.get("error") == "compression_required":
+        if details.get("error") in ("compression_required", "host_maintenance"):
             print(message, file=sys.stderr)
             return 1
         wait = f"; retry after {delay}s" if exc.code == 429 and "retry_after_seconds" in details else ""

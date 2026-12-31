@@ -288,11 +288,16 @@ def http_error_details(exc):
         data["error"] = "compression_required"
         msg = "Host HTTP 429 (compression required): check proxy forwarding of Accept-Encoding: gzip and response decoding"
     elif code == 429 or 500 <= code < 600:
-        data["error"] = "rate_limited" if code == 429 else "server_error"
-        msg = f"Host HTTP {code} ({data['error'].replace('_', ' ')})"
         if retry is not None:
             data["retry_after_seconds"] = retry
-            if code == 429:
+        if code == 503 and error_json(exc).get("error") == "host_maintenance":
+            data["error"] = "host_maintenance"
+            wait = f"请等待 {retry} 秒后重试" if retry is not None else "请稍后重试"
+            msg = f"Host HTTP 503 (host_maintenance) 站点维护中，{wait}"
+        else:
+            data["error"] = "rate_limited" if code == 429 else "server_error"
+            msg = f"Host HTTP {code} ({data['error'].replace('_', ' ')})"
+            if code == 429 and retry is not None:
                 msg += f"; retry after {retry}s"
     else:
         msg = f"Host HTTP {code}"
@@ -318,8 +323,8 @@ def remote(url, token, message, timeout=1100):
                     print(f"Proxy error: HTTPError - {reason}", file=sys.stderr)
             elif exc.code == 429 and polling:
                 code, reason = -32013, "Query rate limit exceeded"
-            elif exc.code == 503 and body.get("error") == "host_maintenance":
-                code, reason, details["error"] = -32012, "Host is under maintenance.", "host_maintenance"
+            elif exc.code == 503 and mapped.get("error") == "host_maintenance":
+                code, reason, details = -32012, "Host is under maintenance.", mapped
             elif exc.code == 503 and body == {"error": "Host upgrade in progress"}:
                 # Deprecated pre-#387 Python Host compat; Rust pm-host emits 503 host_maintenance (-32012).
                 code = -32011
