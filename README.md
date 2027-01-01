@@ -139,9 +139,10 @@ python -I client.pyz olean pull --task T --slice frozen-ancestors --into ./LakeP
 
 代理只在当前进程中跟踪租约。需要在重启后核实时，请保留原来的 `node_id`、`lease_epoch`、`submission_id` 和可选的 `agent_id`，连同 `operation` 查询，不要同时传 `job_id`。正式证明用 `submit_proof`，拆解按模式用 `submit_skeleton` 或 `submit_refinement`。
 
+- **`503 host_maintenance`** 表示站点维护中。`api`、`doctor` 和 `olean` 会提示稍后重试。若 Host 返回有效的秒数型 `Retry-After`，提示会包含等待秒数，MCP 的 `-32012` 错误也会附上 `data.retry_after_seconds`。客户端不会自动重放该请求。MCP 收到维护响应后会按此秒数推迟后台 `ping`，未提供有效秒数时推迟 120 秒。
 - **`429 compression required`**：等待不会改变压缩协商能力。2.14.0 等旧客户端请先升级到 4.x；4.x 客户端已自动发送 `Accept-Encoding: gzip` 并解压，仍报错请检查中间代理是否剥离了该请求头。普通查询限流才会遵循 `Retry-After`；详细退避规则与只读重试白名单见[研究项目指引](docs/RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)。
 - **`401` 未授权**：可能表示凭据未送达、已撤销或对应旧版已移除授权。请核对站点 URL、凭据文件路径或环境变量名，使用 `doctor --url "$PROOFMESH_URL" --token-file ...` 检查，必要时重跑安装器并加 `--reauthorize`（或 `-Reauthorize`）。能正常连接的成员无需统一重装。
-- **结构化错误与代理诊断**：集成方应按 `data.error` 识别 `compression_required`、`unauthorized`、`forbidden`、`not_found`、`rate_limited`、`server_error`；网络或代理异常时运行 `doctor --url "$PROOFMESH_URL"` 定位，或加 `--proxy direct` 绕过失效代理。
+- **结构化错误与代理诊断**：集成方应按 `data.error` 识别 `compression_required`、`unauthorized`、`forbidden`、`not_found`、`rate_limited`、`host_maintenance`、`server_error`；网络或代理异常时运行 `doctor --url "$PROOFMESH_URL"` 定位，或加 `--proxy direct` 绕过失效代理。
 - **旧版迁移与 Host 侧排查**：2.x / 3.0 升级、回滚与卸载见[兼容、迁移与回滚说明](docs/COMPATIBILITY.md)；Host 侧 v4 凭据迁移与网关排查见 [ProofMesh 成员接入与 v4 升级](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md)。
 
 ## 文档导航

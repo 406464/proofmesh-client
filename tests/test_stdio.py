@@ -334,6 +334,40 @@ def test_proxy_maps_maintenance_and_upgrade(fake_host):
         assert reply["error"]["data"]["retry_after_seconds"] == 3
 
 
+@pytest.mark.parametrize("delay,seconds", [("300", 300), ("0", 0), ("invalid", None), (None, None)])
+def test_maintenance_preserves_retry_after_and_defers_presence(monkeypatch, delay, seconds):
+    monkeypatch.setattr("proofmesh_client.presence.monotonic", lambda: 10)
+    session = _session(max_calls=1)
+    headers = {"Retry-After": delay} if delay is not None else {}
+    body = BytesIO(b'{"error":"host_maintenance","message":"private"}')
+    error = HTTPError(session.args.url, 503, "unavailable", headers, body)
+    send = Mock(side_effect=error)
+    monkeypatch.setattr(stdio.opener, "open", send)
+    reply, _ = session.process_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                        "params": {"name": "list_work", "arguments": {"view": "tasks"}}})
+    data = {"http_status": 503, "error": "host_maintenance"}
+    if seconds is not None:
+        data["retry_after_seconds"] = seconds
+    assert reply["error"]["code"] == -32012 and reply["error"]["data"] == data
+    assert "private" not in str(reply) and session.calls == 0
+    assert session.presence.defer_until == 10 + (seconds if seconds is not None else 120)
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize("status,payload", [
+    (500, {"error": "host_maintenance"}),
+    (503, {"error": "unavailable", "message": "host_maintenance"}),
+])
+def test_other_server_errors_do_not_trigger_maintenance(monkeypatch, status, payload):
+    session = _session()
+    error = HTTPError(session.args.url, status, "unavailable", {}, BytesIO(json.dumps(payload).encode()))
+    monkeypatch.setattr(stdio.opener, "open", Mock(side_effect=error))
+    reply, _ = session.process_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert reply["error"]["code"] == -32603
+    assert reply["error"]["data"] == {"http_status": status, "error": "server_error"}
+    assert session.presence.defer_until == 0
+
+
 def test_proxy_budget_blocks_only_budgeted_tools(fake_host):
     with fake_host as host, _tool_proxy(host.origin, "--max-calls", "1") as call:
         assert call("claim_node", {"agent_id": "a1"})["result"]

@@ -32,6 +32,10 @@ def http_failure(exc, service):
         detail = f"请等待 {delay} 秒后重试" if delay is not None else "请稍后重试"
         return CacheError(f"{service} HTTP {exc.code} 请求受限，{detail}")
     if service == "Host":
+        if exc.code == 503:
+            message, details = stdio.http_error_details(exc)
+            if details.get("error") == "host_maintenance":
+                return CacheError(message)
         detail = {
             401: "凭据未授权，请核对站点并重新登录",
             403: "角色或任务权限不足，请核对租约和项目授权",
