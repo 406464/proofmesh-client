@@ -34,6 +34,26 @@ def _check_client_update(url, runtime):
         )
 
 
+def _doctor_runtime(url, token, verifier):
+    # Verifier credentials cannot read /api/runtime. Private dashboards may
+    # also deny anonymous runtime requests, but bootstrap is always public.
+    try:
+        runtime = device_login.request(url, "/api/runtime", None if verifier else token)
+    except HTTPError as exc:
+        if not verifier or exc.code not in (401, 403):
+            raise
+        exc.close()
+        runtime = device_login.request(url, "/api/web/bootstrap")
+        if not isinstance(runtime, dict) or not planner.available(runtime):
+            raise ValueError("/api/runtime 受限，无法确认站点能力") from None
+        print("/api/runtime 受限，已通过 /api/web/bootstrap 核对站点能力")
+        return runtime
+    if not isinstance(runtime, dict) or runtime.get("service") != "ProofMesh":
+        raise ValueError("/api/runtime failed")
+    print("/api/runtime OK")
+    return runtime
+
+
 def doctor(url, token, proxy=None):
     if sys.version_info < (3, 11):
         raise ValueError("Python 3.11+ required")
@@ -46,11 +66,10 @@ def doctor(url, token, proxy=None):
         print("/api/health OK")
         primary_role = health.get("role")
         roles = set(health.get("roles") or ()) | ({primary_role} if primary_role else set())
-        runtime = device_login.request(url, "/api/runtime", None if primary_role in device_login.VERIFIER_DEVICES else token)
-        if runtime.get("service") != "ProofMesh":
-            raise ValueError("/api/runtime failed")
-        print("/api/runtime OK")
+        runtime = _doctor_runtime(url, token, primary_role in device_login.VERIFIER_DEVICES)
         _check_client_update(url, runtime)
+        if token and health.get("member_id") and planner.available(runtime):
+            planner.show_status(url, token, device_login.request, role=primary_role)
         if primary_role in device_login.VERIFIER_DEVICES or "trusted_verifier" in roles:
             enroll = device_login._worker_enroll(url, token)
             if enroll.get("quarantined") is True:
@@ -62,9 +81,6 @@ def doctor(url, token, proxy=None):
             print(f"verifier enroll OK (ready={enroll.get('ready')})")
         elif "draft_verifier" in roles:
             print("verifier enroll: skipped (非验证器主令牌，默认 draft_verifier 不影响 MCP 使用)")
-        if (token and health.get("member_id") and primary_role not in device_login.VERIFIER_DEVICES
-                and planner.available(runtime)):
-            planner.show_status(url, token, device_login.request)
 
 
 def main(argv=None):
@@ -115,6 +131,12 @@ def main(argv=None):
         print("已取消", file=sys.stderr)
         return 130
     except HTTPError as exc:
+        if args.command == "api" and exc.code == 429:
+            hint = planner.rate_limit_message(args.url, stdio.error_json(exc))
+            if hint:
+                exc.close()
+                print(hint, file=sys.stderr)
+                return 1
         delay = (exc.headers or {}).get("Retry-After", "").strip()
         with exc:
             message, details = stdio.http_error_details(exc)

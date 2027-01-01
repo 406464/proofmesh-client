@@ -50,6 +50,19 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 - **网络与代理**：登录与运行时支持 `--proxy auto|direct|system|http://host:port` 或环境变量 `PROOFMESH_PROXY`。默认 `auto` 会在代理不可达时尝试直连。安装脚本下载失败时也会尝试直连。
   - HTTPS Host 仍受支持。客户端和 Windows 下载器无法加密到代理的连接，遇到 `https://` 代理会在连接前停止，`auto` 也不会回退。请按网络策略使用 `--proxy direct`（Windows 下载器可设 `PROOFMESH_PROXY=direct`）或可信的 HTTP 代理端口。客户端不支持 SOCKS 代理。
 
+## 开通 Planner 和查询配额
+
+可以在同一站点的 `/account` 开通后重新登录。已有该站点的 Prover 凭据时，也可以在交互终端运行以下命令。请把环境变量设置为可信 Host 和本机私有凭据文件路径。
+
+```sh
+python -I client.pyz login --url "$PROOFMESH_URL" --install planner --apply-planner-with "$PROVER_TOKEN_FILE"
+python -I client.pyz doctor --url "$PROOFMESH_URL" --token-file "$PLANNER_TOKEN_FILE"
+```
+
+客户端先核对凭据、成员及当前开通状态。只有显式指定 `--apply-planner-with`、尚未开通且在终端确认后才申请。回车取消，管道输入不能确认。使用同一 GitHub 账号继续设备授权，原 Prover 凭据仍按原权限使用。也可用 `--role planner --token-out <新文件>` 替代 `--install planner`。如果申请时连接中断，请先在个人中心核对结果。
+
+支持 `planner_flow` 的站点会在 `doctor` 中显示后审状态、滚动一小时配额及最近三条工单的脱敏回复。上限为零表示暂停建题，可在 `/account?tab=feedback` 申请恢复。后审撤权后，请用仍有效的 Prover 或具名验证者凭据查询冷却时间与反馈。验证者凭据不能申请 Planner。旧站点可沿用管理员授权方式，无需更换原有 MCP 配置。
+
 ## 凭据路径与权限
 
 - **客户端程序（zipapp）**：安装脚本将 `client.pyz` 下载到临时文件并校验 `client.pyz.sha256`，鉴权通过后再原子发布到：
