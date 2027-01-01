@@ -14,6 +14,10 @@ from ..http_transport import retry_after
 MAX_ASSET = 180 * 1024**2
 MAX_METADATA = 4 * 1024**2
 REDIRECTS = {301, 302, 303, 307, 308}
+SIGNED_HOSTS = {"objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+PUBLIC_ASSET = re.compile(
+    r"/ProofMesh-org/pmev-packs-pilot/releases/download/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/([^/]+)"
+)
 
 
 class CacheError(ValueError):
@@ -40,8 +44,12 @@ def http_failure(exc, service):
             401: "凭据未授权，请核对站点并重新登录",
             403: "角色或任务权限不足，请核对租约和项目授权",
             404: "未找到缓存接口或快照，请检查 Host 版本和快照编号",
+            400: "快照编号或筛选条件无效，请核对任务和项目编号",
+            502: "GitHub 换签失败，本次可能已计入配额，请稍后重试",
             503: "缓存服务不可用，请联系管理员检查缓存仓配置",
-        }.get(exc.code, "请求失败，拒绝跟随 Host 重定向")
+        }.get(exc.code, "拒绝跟随 Host 重定向" if exc.code in REDIRECTS else "缓存请求失败")
+        if exc.code == 503 and stdio.error_json(exc).get("error") == "olean_cache_storage":
+            detail = "缓存元数据存储暂不可用，请稍后重试"
     elif exc.code in (401, 403, 410, 618) and not limited:
         # Signed URLs can expire between shards. Host errors, rate limits
         # and interrupted transfers never enter this path.
@@ -67,27 +75,29 @@ def host_json(url, token, *, grant=False):
             raise http_failure(exc, "Host") from None
 
 
-def check_url(url, *, redirected=False):
-    if (not isinstance(url, str) or not url.isascii() or not url.isprintable()
+def check_url(url, *, public_asset=None):
+    """A private grant already contains the Location of GitHub's 302."""
+    if (not isinstance(url, str) or len(url) > 8192 or not url.startswith("https://")
+            or not url.isascii() or not url.isprintable()
             or any(c in url for c in (" ", "\\", "#"))):
         raise CacheError("拒绝无效的下载链接")
     target = urlsplit(url)
-    origins = {"objects.githubusercontent.com", "github.com"}
-    if redirected:
-        origins.add("release-assets.githubusercontent.com")
-    if (target.scheme != "https" or target.hostname not in origins
-            or target.netloc.lower() not in {target.hostname, target.hostname + ":443"}
-            or not target.path.startswith("/") or target.path.startswith("//")):
-        raise CacheError("下载地址必须使用受信任的 GitHub HTTPS 域名")
-    if target.hostname == "github.com" and not re.fullmatch(
-        r"/[\w.-]+/[\w.-]+/releases/download/[^/]+/[^/]+", target.path
-    ):
-        raise CacheError("仅允许 GitHub Release 资源下载路径")
+    if public_asset is not None:
+        match = PUBLIC_ASSET.fullmatch(target.path)
+        if (target.netloc != "github.com" or "?" in url or not match
+                or match[1] != public_asset):
+            raise CacheError("公共基座必须使用对应的 GitHub Release 资源地址")
+    elif (target.netloc not in SIGNED_HOSTS or not target.query or target.path in ("", "/")
+          or target.path.startswith("//") or "%" in target.path
+          or any(p in (".", "..") for p in target.path.split("/"))):
+        raise CacheError("拒绝无效的 GitHub HTTPS 临时下载链接")
 
 
-def _asset_response(opener, url):
-    for hop in range(5):
-        check_url(url, redirected=hop > 0)
+def _asset_response(opener, asset):
+    url = asset["url"]
+    name = asset["asset_name"] if url.startswith("https://github.com/") else None
+    for _ in range(5):
+        check_url(url, public_asset=name)
         # Always construct a new request. Do not copy any headers across origins.
         try:
             return network.open_request(opener, Request(url), 60)
@@ -96,9 +106,11 @@ def _asset_response(opener, url):
                 location = (exc.headers or {}).get("Location")
                 if exc.code not in REDIRECTS or not location:
                     raise http_failure(exc, "GitHub") from None
-                if not location.isprintable():
+                if (not location.isprintable() or location != location.strip()
+                        or (hasattr(exc.headers, "get_all") and len(exc.headers.get_all("Location")) != 1)):
                     raise CacheError("拒绝无效的下载重定向")
                 url = urljoin(url, location)
+                name = None  # A public release can only redirect to a signed CDN URL.
     raise CacheError("GitHub 下载重定向过多")
 
 
@@ -106,7 +118,7 @@ def download(opener, asset, dest):
     size = asset["size_bytes"]
     digest = hashlib.sha256()
     try:
-        with _asset_response(opener, asset["url"]) as reply, dest.open("xb") as out:
+        with _asset_response(opener, asset) as reply, dest.open("xb") as out:
             if reply.status != 200:
                 raise CacheError("GitHub 未返回完整文件")
             received = 0
